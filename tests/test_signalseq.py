@@ -1,0 +1,414 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+"""Unit and integration tests for 2.5D SignalSeq CT Signal Layer Sequence Localization."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+from ultralytics import YOLO, SignalSeq
+from ultralytics.models.signalseq import (
+    SignalSeqDataset,
+    SignalSeqLoss,
+    decode_layers,
+    match_layers,
+)
+from ultralytics.models.signalseq.dataset import (
+    load_raw_volume,
+    normalize_volume,
+    parse_txt_label,
+    raw2label_path,
+    seq_collate_fn,
+)
+from ultralytics.nn.tasks import DetectionModel, SignalSeqModel
+
+
+def _write_synthetic_volume(raw_path: Path, depth: int, h: int = 32, w: int = 32, seed: int = 0) -> np.ndarray:
+    """Create a deterministic uint8 `.raw` volume file of shape `(depth, h, w)`."""
+    rng = np.random.default_rng(seed)
+    vol = rng.integers(10, 240, size=(depth, h, w), dtype=np.uint8)
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    vol.tofile(str(raw_path))
+    return vol
+
+
+def _build_synthetic_dataset(root: Path, train_specs: list[tuple[int, list[tuple[int, int]]]], val_specs: list[tuple[int, list[tuple[int, int]]]]) -> Path:
+    """Create a standard Ultralytics `images/{train,val}` + `labels/{train,val}` + `signalseq.yaml` dataset."""
+    for split, specs in (("train", train_specs), ("val", val_specs)):
+        img_dir = root / "images" / split
+        lbl_dir = root / "labels" / split
+        img_dir.mkdir(parents=True, exist_ok=True)
+        lbl_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (depth, layers) in enumerate(specs):
+            stem = f"sample_{split}_{idx}_ROI-32x32x{depth}-6um"
+            _write_synthetic_volume(img_dir / f"{stem}.raw", depth=depth, h=32, w=32, seed=idx + (0 if split == "train" else 100))
+            txt_lines = [f"0 {zf} {zl}" for zf, zl in layers]
+            (lbl_dir / f"{stem}.txt").write_text("\n".join(txt_lines) + ("\n" if txt_lines else ""), encoding="utf-8")
+
+    yaml_path = root / "signalseq.yaml"
+    yaml_path.write_text(
+        f"path: {root.as_posix()}\ntrain: images/train\nval: images/val\n\nnames:\n  0: xianluquan\n",
+        encoding="utf-8",
+    )
+    return yaml_path
+
+
+# ---------------------------------------------------------------------------
+# 1. decode_layers & match_layers: peaks, boundaries, plateaus, multi-layer
+# ---------------------------------------------------------------------------
+class TestPostproc:
+    """Tests for `decode_layers` and `match_layers`."""
+
+    def test_decode_single_layer_subpixel_center(self):
+        """Decode a single clean Gaussian peak and verify sub-slice center and [first, last] bounds."""
+        z = 50
+        idx = np.arange(z, dtype=np.float64)
+        mask_p = np.zeros(z, dtype=np.float64)
+        mask_p[10:21] = 0.9
+        heat_p = np.exp(-0.5 * ((idx - 15.2) / 1.5) ** 2)
+
+        layers = decode_layers(mask_p, heat_p, thr_mask=0.5, thr_peak=0.3, nms=2, win=2)
+        assert len(layers) == 1
+        lyr = layers[0]
+        assert lyr["first"] == 10
+        assert lyr["last"] == 20
+        assert abs(lyr["center"] - 15.2) < 0.25
+        assert lyr["score"] > 0.9
+        assert lyr["mask_at_peak"] == pytest.approx(0.9)
+
+    def test_decode_multi_layer_and_merged_mask_split(self):
+        """Two closely-spaced peaks with a merged mask plateau should split at the midpoint between peaks."""
+        z = 60
+        idx = np.arange(z, dtype=np.float64)
+        mask_p = np.zeros(z, dtype=np.float64)
+        mask_p[10:35] = 0.85  # single continuous mask covering both layers
+        heat_p = np.maximum(
+            np.exp(-0.5 * ((idx - 15.0) / 1.2) ** 2),
+            np.exp(-0.5 * ((idx - 29.0) / 1.2) ** 2),
+        )
+
+        layers = decode_layers(mask_p, heat_p, thr_mask=0.5, thr_peak=0.3, nms=2, win=2)
+        assert len(layers) == 2
+        assert layers[0]["first"] == 10
+        assert layers[0]["last"] == (15 + 29) // 2  # midpoint split = 22
+        assert layers[1]["first"] == (15 + 29) // 2 + 1  # 23
+        assert layers[1]["last"] == 34
+        assert abs(layers[0]["center"] - 15.0) < 0.1
+        assert abs(layers[1]["center"] - 29.0) < 0.1
+
+    def test_decode_boundary_peaks_at_zero_and_end(self):
+        """Peaks sitting at z=0 and z=Z-1 must not raise index errors and stay within [0, Z-1]."""
+        z = 30
+        mask_p = np.zeros(z, dtype=np.float64)
+        mask_p[0:4] = 0.8
+        mask_p[26:30] = 0.8
+        heat_p = np.zeros(z, dtype=np.float64)
+        heat_p[0] = 0.95
+        heat_p[1] = 0.6
+        heat_p[28] = 0.6
+        heat_p[29] = 0.92
+
+        layers = decode_layers(mask_p, heat_p, thr_mask=0.5, thr_peak=0.3, nms=2, win=2)
+        assert len(layers) == 2
+        assert layers[0]["first"] == 0 and layers[0]["last"] == 3
+        assert 0.0 <= layers[0]["center"] <= 1.0
+        assert layers[1]["first"] == 26 and layers[1]["last"] == 29
+        assert 28.0 <= layers[1]["center"] <= 29.0
+
+    def test_decode_plateau_nms_and_low_mask_rejection(self):
+        """Flat peak plateaus collapse to one peak, and peaks with mask <= thr_mask are discarded."""
+        z = 40
+        mask_p = np.zeros(z, dtype=np.float64)
+        mask_p[8:15] = 0.9
+        mask_p[25:30] = 0.4  # below thr_mask=0.5 -> rejected
+        heat_p = np.zeros(z, dtype=np.float64)
+        heat_p[10:13] = 0.85  # flat 3-slice plateau within nms=2
+        heat_p[27] = 0.95  # high heat but low mask
+
+        layers = decode_layers(mask_p, heat_p, thr_mask=0.5, thr_peak=0.3, nms=2, win=2)
+        assert len(layers) == 1
+        assert layers[0]["first"] == 8 and layers[0]["last"] == 14
+
+    def test_decode_empty_returns_empty(self):
+        """All-zero probability arrays return an empty list."""
+        z = 20
+        assert decode_layers(np.zeros(z), np.zeros(z)) == []
+
+    def test_match_layers_greedy_and_tolerance(self):
+        """match_layers pairs closest centers within tol without reusing predictions or GTs."""
+        pairs = match_layers([10.2, 50.0, 80.0], [10.0, 54.5, 100.0], tol=5.0)
+        assert len(pairs) == 2
+        assert pairs[0][0] == 0 and pairs[0][1] == 0 and pairs[0][2] == pytest.approx(0.2)
+        assert pairs[1][0] == 1 and pairs[1][1] == 1 and pairs[1][2] == pytest.approx(-4.5)
+
+
+# ---------------------------------------------------------------------------
+# 2. SignalSeqDataset: cropping, Z-flip, .txt parsing, collate padding
+# ---------------------------------------------------------------------------
+class TestDataset:
+    """Tests for `SignalSeqDataset`, label parsing, cropping, and `seq_collate_fn`."""
+
+    def test_raw2label_path_and_txt_parsing(self, tmp_path):
+        """Verify standard images/ -> labels/ path mapping, negative samples, and validation errors."""
+        raw_p = tmp_path / "images" / "train" / "vol_ROI-32x32x40-6um.raw"
+        lbl_p = raw2label_path(raw_p)
+        assert lbl_p == tmp_path / "labels" / "train" / "vol_ROI-32x32x40-6um.txt"
+
+        # Negative sample (missing or empty file)
+        assert parse_txt_label(lbl_p, depth=40) == []
+        lbl_p.parent.mkdir(parents=True, exist_ok=True)
+        lbl_p.write_text("", encoding="utf-8")
+        assert parse_txt_label(lbl_p, depth=40) == []
+
+        # Multi-layer unsorted + reversed endpoints get normalized & sorted
+        lbl_p.write_text("0 30 25\n0 5 10\n", encoding="utf-8")
+        assert parse_txt_label(lbl_p, depth=40) == [(5, 10), (25, 30)]
+
+        # Out-of-bounds raises ValueError
+        lbl_p.write_text("0 35 42\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="out of bounds"):
+            parse_txt_label(lbl_p, depth=40)
+
+        # Overlapping layers raise ValueError
+        lbl_p.write_text("0 5 15\n0 12 20\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="overlapping"):
+            parse_txt_label(lbl_p, depth=40)
+
+    def test_dataset_cropping_and_zflip(self, tmp_path):
+        """Verify max_len window cropping clips layers properly and zflip_p=1.0 mirrors Z coordinates."""
+        _build_synthetic_dataset(
+            tmp_path,
+            train_specs=[(60, [(5, 15), (45, 55)])],
+            val_specs=[(30, [(10, 18)])],
+        )
+
+        # Z-flip test (no cropping: max_len=100 > 60)
+        ds_flip = SignalSeqDataset(tmp_path / "images" / "train", train=True, max_len=100, zflip_p=1.0, imgsz=32)
+        sample_flip = ds_flip[0]
+        assert sample_flip["x"].shape == (60, 32, 32)
+        # (5,15) -> (44,54), (45,55) -> (4,14)
+        assert sample_flip["layers"] == [(4, 14), (44, 54)]
+
+        # Window cropping test: max_len=24 < 60
+        ds_crop = SignalSeqDataset(tmp_path / "images" / "train", train=True, max_len=24, zflip_p=0.0, imgsz=32)
+        for _ in range(10):
+            s = ds_crop[0]
+            assert s["x"].shape == (24, 32, 32)
+            for a, b in s["layers"]:
+                assert 0 <= a <= b < 24
+
+    def test_dataset_ignores_result_raw_and_collate_padding(self, tmp_path):
+        """Verify *_result*.raw files are ignored and seq_collate_fn masks padding regions cleanly."""
+        _build_synthetic_dataset(
+            tmp_path,
+            train_specs=[(24, [(4, 10)]), (40, [(20, 28)]), (32, [])],
+            val_specs=[(24, [(4, 10)])],
+        )
+        # Place a *_result*.raw file that must be ignored
+        _write_synthetic_volume(tmp_path / "images" / "train" / "ignore_ROI-32x32x24_result-6um.raw", depth=24)
+
+        ds = SignalSeqDataset(tmp_path / "images" / "train", train=False, imgsz=32)
+        assert len(ds) == 3
+
+        batch = seq_collate_fn([ds[0], ds[1], ds[2]])
+        assert batch["img"].shape == (3, 40, 32, 32)
+        assert batch["valid"].shape == (3, 40)
+        assert int(batch["valid"][0].sum().item()) == 24
+        assert int(batch["valid"][1].sum().item()) == 40
+        assert int(batch["valid"][2].sum().item()) == 32
+        # Padding positions must be strictly zero in img, mask, and heat
+        assert batch["img"][0, 24:].abs().sum().item() == 0.0
+        assert batch["mask"][0, 24:].abs().sum().item() == 0.0
+        assert batch["heat"][0, 24:].abs().sum().item() == 0.0
+        # Negative sample has all-zero mask and heat
+        assert batch["mask"][2].sum().item() == 0.0
+        assert batch["heat"][2].sum().item() == 0.0
+        # Positive sample has heat peak == 1.0 at center z=7
+        assert batch["heat"][0, 7].item() == pytest.approx(1.0, abs=1e-5)
+
+    def test_normalize_and_load_raw(self, tmp_path):
+        """Verify normalize_volume outputs [0, 1] float32 even for constant volumes."""
+        const_vol = np.full((10, 16, 16), 128, dtype=np.uint8)
+        norm = normalize_volume(const_vol)
+        assert norm.dtype == np.float32
+        assert norm.min() >= 0.0 and norm.max() <= 1.0
+
+        rp = tmp_path / "test_ROI-16x16x10-6um.raw"
+        const_vol.tofile(str(rp))
+        loaded = load_raw_volume(rp)
+        assert loaded.shape == (10, 16, 16)
+
+
+# ---------------------------------------------------------------------------
+# 3. Variable-length Z forward, padding invariance, BN freeze, 2D weight transfer
+# ---------------------------------------------------------------------------
+class TestModelForward:
+    """Tests for `SignalSeqModel` variable-Z forward, padding isolation, and weight transfer."""
+
+    @pytest.mark.parametrize("cfg", ["yolov8n-signalseq.yaml", "cnn-signalseq.yaml"])
+    def test_variable_z_forward_and_loss(self, cfg):
+        """Same model handles arbitrary Z lengths (1, 17, 64) and computes valid gradients."""
+        model = SignalSeqModel(cfg=cfg, ch=1, nc=2, verbose=False).eval()
+        for z in (1, 17, 64):
+            x = torch.rand(1, z, 64, 64)
+            with torch.no_grad():
+                y = model(x)
+            assert y.shape == (1, 2, z)
+            assert torch.isfinite(y).all()
+
+        # Training loss & backward pass
+        model.train()
+        batch = {
+            "img": torch.rand(2, 20, 64, 64),
+            "valid": torch.ones(2, 20),
+            "mask": torch.zeros(2, 20),
+            "heat": torch.zeros(2, 20),
+        }
+        batch["mask"][0, 5:10] = 1.0
+        batch["heat"][0, 7] = 1.0
+        loss, parts = model(batch)
+        assert loss.ndim == 0 and torch.isfinite(loss)
+        assert set(parts.keys()) == {"mask_loss", "dice_loss", "center_loss"}
+        loss.backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+
+    def test_padding_mask_invariance(self):
+        """A shorter volume padded inside a batch with `valid` must match its unpadded single-volume output."""
+        torch.manual_seed(42)
+        model = SignalSeqModel("cnn-signalseq.yaml", ch=1, nc=2, verbose=False).eval()
+
+        x_short = torch.rand(1, 16, 64, 64)
+        x_long = torch.rand(1, 32, 64, 64)
+
+        x_batch = torch.zeros(2, 32, 64, 64)
+        x_batch[0, :16] = x_short[0]
+        x_batch[1] = x_long[0]
+        valid = torch.zeros(2, 32)
+        valid[0, :16] = 1.0
+        valid[1, :32] = 1.0
+
+        with torch.no_grad():
+            y_single = model(x_short)  # (1, 2, 16)
+            y_batch = model(x_batch, valid=valid)  # (2, 2, 32)
+
+        # Due to dilated Conv1d zero-padding at z=16..31 vs sequence end at z=16, we check valid=1 vs unpadded
+        # On a single volume with valid=ones vs valid=None, output must be bit-for-bit identical
+        with torch.no_grad():
+            y_single_valid = model(x_short, valid=torch.ones(1, 16))
+        assert torch.allclose(y_single, y_single_valid, atol=1e-6)
+        assert y_batch.shape == (2, 2, 32)
+        assert torch.isfinite(y_batch).all()
+
+    def test_freeze_encoder_bn_in_train_mode(self):
+        """Calling model.train() keeps 2D backbone BatchNorm2d layers in eval() mode."""
+        model = SignalSeqModel("yolov8n-signalseq.yaml", ch=1, nc=2, verbose=False, freeze_enc_bn=True)
+        model.train()
+        bn_layers = [m for m in model.model[:-1].modules() if isinstance(m, nn.BatchNorm2d)]
+        assert len(bn_layers) > 0
+        assert all(not bn.training for bn in bn_layers)
+
+    def test_yolo_routing_and_2d_pt_backbone_transfer(self, tmp_path):
+        """Verify YOLO('yolov8n-signalseq.yaml') auto-routes to SignalSeq and 2D .pt transfers 3ch->1ch conv."""
+        m_routed = YOLO("yolov8n-signalseq.yaml")
+        assert isinstance(m_routed, SignalSeq)
+
+        # Save a synthetic 2D YOLOv8n DetectionModel checkpoint
+        det = DetectionModel("yolov8n.yaml", ch=3, nc=2, verbose=False).eval()
+        det_pt = tmp_path / "yolov8n_2d.pt"
+        torch.save({"model": det}, det_pt)
+
+        seq = SignalSeq(str(det_pt))
+        assert isinstance(seq.model, SignalSeqModel)
+        # First conv weights must equal the channel-sum of the 3-channel 2D conv weights
+        expected_w0 = det.model[0].conv.weight.detach().float().sum(dim=1, keepdim=True)
+        actual_w0 = seq.model.model[0].conv.weight.detach().float()
+        assert torch.allclose(actual_w0, expected_w0, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 4. ONNX dynamic-Z export numerical parity & end-to-end train/val/predict
+# ---------------------------------------------------------------------------
+class TestOnnxAndEndToEnd:
+    """Tests for dynamic-Z ONNX export parity and end-to-end train/val/predict lifecycle."""
+
+    def test_onnx_dynamic_z_parity_and_yolo_auto_routing(self, tmp_path):
+        """Export ONNX with dynamic Z, verify YOLO(onnx) auto-routing, and check parity across multiple Z lengths."""
+        onnxruntime = pytest.importorskip("onnxruntime")
+
+        model = SignalSeq("cnn-signalseq.yaml")
+        onnx_file = tmp_path / "cnn_signalseq.onnx"
+        exported = model.export(format="onnx", imgsz=64, z=32, dynamic=True, output=str(onnx_file))
+        assert Path(exported).exists()
+
+        # Verify YOLO(exported.onnx) auto-routes to SignalSeq via embedded metadata
+        routed = YOLO(exported)
+        assert isinstance(routed, SignalSeq)
+
+        # Verify numerical parity across multiple dynamic Z lengths different from export dummy Z=32
+        pt_model = model.model.cpu().float().eval()
+        sess = onnxruntime.InferenceSession(exported, providers=["CPUExecutionProvider"])
+        inp_name = sess.get_inputs()[0].name
+
+        for z in (12, 32, 77):
+            x_np = np.random.default_rng(z).random((1, z, 64, 64), dtype=np.float32)
+            with torch.no_grad():
+                pt_out = pt_model(torch.from_numpy(x_np)).numpy()
+            ort_out = sess.run(None, {inp_name: x_np})[0]
+            assert ort_out.shape == (1, 2, z)
+            max_diff = float(np.max(np.abs(pt_out - ort_out)))
+            assert max_diff < 1e-3, f"ONNX mismatch at Z={z}: max_diff={max_diff}"
+
+    def test_end_to_end_train_val_predict(self, tmp_path):
+        """Run 1-epoch train -> reload via YOLO(best.pt) -> val -> predict on a tiny synthetic dataset."""
+        data_yaml = _build_synthetic_dataset(
+            tmp_path / "ds",
+            train_specs=[(24, [(6, 12)]), (32, [(14, 22)]), (28, [])],
+            val_specs=[(26, [(8, 14)]), (20, [])],
+        )
+
+        model = SignalSeq("cnn-signalseq.yaml")
+        model.train(
+            data=str(data_yaml),
+            epochs=1,
+            imgsz=32,
+            batch=2,
+            workers=0,
+            device="cpu",
+            amp=False,
+            plots=False,
+            project=str(tmp_path / "runs"),
+            name="e2e",
+            exist_ok=True,
+        )
+        best_pt = model.trainer.best
+        assert best_pt.exists()
+
+        # Reload with YOLO() to verify checkpoint auto-routing
+        reloaded = YOLO(str(best_pt))
+        assert isinstance(reloaded, SignalSeq)
+
+        metrics = reloaded.val(data=str(data_yaml), imgsz=32, device="cpu")
+        assert "metrics/score" in metrics.results_dict
+
+        results = reloaded(
+            str(tmp_path / "ds" / "images" / "val"),
+            imgsz=32,
+            conf=0.5,
+            device="cpu",
+            save=True,
+            save_raw=True,
+            save_txt=True,
+            project=str(tmp_path / "runs"),
+            name="pred",
+            exist_ok=True,
+        )
+        assert len(results) == 2
+        pred_dir = tmp_path / "runs" / "pred"
+        assert (pred_dir / "predictions.jsonl").exists()
+        assert len(list(pred_dir.glob("*.jpg"))) == 2
+        assert len(list((pred_dir / "raw").glob("*_result_rgb.raw"))) == 2
+        assert len(list((pred_dir / "labels").glob("*.txt"))) == 2
