@@ -58,8 +58,12 @@ class SignalSeqTrainer(BaseTrainer):
         return resolve_signalseq_data(self.args.data)
 
     def set_model_attributes(self) -> None:
-        """Attach class names to the model."""
+        """Attach class names and map `freeze_enc=True` onto native `args.freeze` before BaseTrainer builds optimizer."""
         self.model.names = self.data.get("names", {0: "mask", 1: "center"})
+        if self.seq_opts.get("freeze_enc", False) and self.args.freeze is None:
+            n_enc = len(unwrap_model(self.model).model) - 1
+            self.args.freeze = n_enc
+            LOGGER.info(f"SignalSeqTrainer: freeze_enc=True -> setting args.freeze={n_enc} (freezing model[:{n_enc}]).")
 
     def get_model(
         self,
@@ -83,14 +87,9 @@ class SignalSeqTrainer(BaseTrainer):
         return model
 
     def _setup_train(self) -> None:
-        """Configure training and optionally freeze the 2D encoder backbone."""
+        """Configure training and log effective batch/accumulation settings."""
         super()._setup_train()
         LOGGER.info(f"SignalSeqTrainer: batch={self.batch_size}, accumulate={self.accumulate}, nbs={self.args.nbs}")
-        if self.seq_opts.get("freeze_enc", False):
-            m = unwrap_model(self.model)
-            for p in m.model[:-1].parameters():
-                p.requires_grad = False
-            LOGGER.info("SignalSeqTrainer: frozen 2D encoder backbone (model[:-1]); training SignalSeqHead only.")
 
     def build_optimizer(
         self,

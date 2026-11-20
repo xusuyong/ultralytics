@@ -432,3 +432,38 @@ class TestOnnxAndEndToEnd:
         assert len(list(pred_dir.glob("*.jpg"))) == 2
         assert len(list((pred_dir / "raw").glob("*_result_rgb.raw"))) == 2
         assert len(list((pred_dir / "labels").glob("*.txt"))) == 2
+
+    def test_freeze_enc_excludes_backbone_from_optimizer(self, tmp_path):
+        """freeze_enc=True must freeze model[:-1] BEFORE build_optimizer so backbone is excluded from optimizer."""
+        data_yaml = _build_synthetic_dataset(
+            tmp_path / "ds_freeze",
+            train_specs=[(24, [(6, 12)]), (28, [(10, 18)])],
+            val_specs=[(24, [(6, 12)])],
+        )
+
+        model = SignalSeq("cnn-signalseq.yaml")
+        init_enc_w = model.model.model[0].c1.weight.detach().clone()
+
+        model.train(
+            data=str(data_yaml),
+            epochs=1,
+            imgsz=32,
+            batch=2,
+            workers=0,
+            device="cpu",
+            amp=False,
+            plots=False,
+            freeze_enc=True,
+            project=str(tmp_path / "runs"),
+            name="freeze_test",
+            exist_ok=True,
+        )
+
+        trainer = model.trainer
+        enc_params = list(trainer.model.model[:-1].parameters())
+        assert all(not p.requires_grad for p in enc_params)
+        opt_param_ids = {id(p) for g in trainer.optimizer.param_groups for p in g["params"]}
+        assert all(id(p) not in opt_param_ids for p in enc_params)
+        # Backbone weights must remain bit-for-bit identical (no weight decay or gradient step applied)
+        after_enc_w = trainer.model.model[0].c1.weight.detach().cpu()
+        assert torch.equal(init_enc_w, after_enc_w)
