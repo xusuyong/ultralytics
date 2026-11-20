@@ -179,10 +179,14 @@ class TestDataset:
             parse_txt_label(lbl_p, depth=40)
 
     def test_dataset_cropping_and_zflip(self, tmp_path):
-        """Verify max_len window cropping clips layers properly and zflip_p=1.0 mirrors Z coordinates."""
+        """Verify label-preserving max_len cropping (both fitting and wide-span) and zflip_p=1.0."""
         _build_synthetic_dataset(
             tmp_path,
-            train_specs=[(60, [(5, 15), (45, 55)])],
+            train_specs=[
+                (60, [(10, 16), (22, 28)]),  # total span = 19 <= max_len=24 -> must keep BOTH layers intact
+                (80, [(5, 11), (65, 71)]),   # total span = 67 > max_len=24 -> must keep at least 1 full layer intact
+                (60, []),                    # negative sample -> random valid crop
+            ],
             val_specs=[(30, [(10, 18)])],
         )
 
@@ -190,16 +194,32 @@ class TestDataset:
         ds_flip = SignalSeqDataset(tmp_path / "images" / "train", train=True, max_len=100, zflip_p=1.0, imgsz=32)
         sample_flip = ds_flip[0]
         assert sample_flip["x"].shape == (60, 32, 32)
-        # (5,15) -> (44,54), (45,55) -> (4,14)
-        assert sample_flip["layers"] == [(4, 14), (44, 54)]
+        # (10,16) -> (43,49), (22,28) -> (31,37)
+        assert sample_flip["layers"] == [(31, 37), (43, 49)]
 
-        # Window cropping test: max_len=24 < 60
+        # Label-preserving cropping test: max_len=24
         ds_crop = SignalSeqDataset(tmp_path / "images" / "train", train=True, max_len=24, zflip_p=0.0, imgsz=32)
-        for _ in range(10):
+        # Case A: both layers fit inside max_len=24 -> every draw must contain both intact (thickness=6)
+        for _ in range(20):
             s = ds_crop[0]
             assert s["x"].shape == (24, 32, 32)
+            assert len(s["layers"]) == 2
             for a, b in s["layers"]:
                 assert 0 <= a <= b < 24
+                assert (b - a) == 6
+            assert (s["layers"][1][0] - s["layers"][0][0]) == 12
+
+        # Case B: wide-span dual-sided layers -> every draw must contain at least one intact layer (thickness=6)
+        for _ in range(20):
+            s = ds_crop[1]
+            assert s["x"].shape == (24, 32, 32)
+            assert len(s["layers"]) >= 1
+            assert any((b - a) == 6 and 0 <= a <= b < 24 for a, b in s["layers"])
+
+        # Case C: negative sample -> empty layers, valid shape
+        s_neg = ds_crop[2]
+        assert s_neg["x"].shape == (24, 32, 32)
+        assert s_neg["layers"] == []
 
     def test_dataset_ignores_result_raw_and_collate_padding(self, tmp_path):
         """Verify *_result*.raw files are ignored and seq_collate_fn masks padding regions cleanly."""

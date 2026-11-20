@@ -195,6 +195,30 @@ class SignalSeqDataset(Dataset):
         x = np.clip(x + np.random.normal(0.0, 0.02, x.shape).astype(np.float32), 0.0, 1.0)
         return np.ascontiguousarray(x, dtype=np.float32)
 
+    @staticmethod
+    def _sample_crop_start(d: int, max_len: int, layers: list[tuple[int, int]]) -> int:
+        """Sample a crop start index `w0` that preserves all labeled layers when they fit within `max_len`.
+
+        - If all layers fit (`max_b - min_a + 1 <= max_len`), sample uniformly over all starts containing every layer.
+        - If layers span more than `max_len` (e.g. dual-sided volumes), pick one layer at random and contain it intact.
+        - If there are no layers (negative sample), sample uniformly from `[0, d - max_len]`.
+        """
+        max_w0 = d - max_len
+        if not layers:
+            return random.randint(0, max_w0)
+        min_a, max_b = layers[0][0], layers[-1][1]
+        if max_b - min_a + 1 <= max_len:
+            lo = max(0, max_b - max_len + 1)
+            hi = min(min_a, max_w0)
+            return random.randint(lo, hi)
+        # Span exceeds max_len: randomly anchor on one layer and keep it intact if possible
+        a_k, b_k = random.choice(layers)
+        lo = max(0, b_k - max_len + 1)
+        hi = min(a_k, max_w0)
+        if lo <= hi:
+            return random.randint(lo, hi)
+        return random.randint(0, max_w0)
+
     def __getitem__(self, i: int) -> dict:
         """Load and preprocess volume i with optional training augmentations."""
         it = self.items[i]
@@ -208,7 +232,7 @@ class SignalSeqDataset(Dataset):
                 x = np.ascontiguousarray(x[::-1])
                 layers = sorted((d - 1 - b, d - 1 - a) for a, b in layers)
             if d > self.max_len:
-                w0 = random.randint(0, d - self.max_len)
+                w0 = self._sample_crop_start(d, self.max_len, layers)
                 x = x[w0 : w0 + self.max_len]
                 layers = [
                     (max(a - w0, 0), min(b - w0, self.max_len - 1))
