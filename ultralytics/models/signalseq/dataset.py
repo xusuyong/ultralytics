@@ -1,0 +1,242 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+"""Dataset and volume preprocessing utilities for 2.5D SignalSeq models.
+
+Standard Ultralytics directory layout:
+    dataset_root/
+      signalseq.yaml
+      images/
+        train/*.raw
+        val/*.raw
+        test/*.raw   (optional)
+      labels/
+        train/*.txt
+        val/*.txt
+        test/*.txt   (optional)
+
+Each label `.txt` contains one signal layer per line:
+    <class_id> <z_first> <z_last>
+Empty or missing `.txt` files represent negative samples (0 signal layers).
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+DEFAULT_IMGSZ = 128
+HEAT_SIGMA = 1.5
+RAW_SHAPE_RE = re.compile(r"_ROI-(\d+)x(\d+)x(\d+)")
+
+
+def parse_raw_shape(path: str | Path) -> tuple[int, int, int]:
+    """Parse (W, H, D) from a `.raw` filename containing `_ROI-<W>x<H>x<D>`."""
+    m = RAW_SHAPE_RE.search(os.path.basename(str(path)))
+    if not m:
+        raise ValueError(f"Filename missing _ROI-WxHxD pattern: {path}")
+    w, h, d = (int(v) for v in m.groups())
+    return w, h, d
+
+
+def load_raw_volume(path: str | Path) -> np.ndarray:
+    """Load a uint8 3D CT `.raw` volume as `(D, H, W)`."""
+    w, h, d = parse_raw_shape(path)
+    vol = np.fromfile(str(path), dtype=np.uint8)
+    if vol.size != w * h * d:
+        raise ValueError(f"Raw file size {vol.size} does not match {w}x{h}x{d}: {path}")
+    return vol.reshape(d, h, w)
+
+
+def normalize_volume(vol: np.ndarray) -> np.ndarray:
+    """Normalize a 3D uint8 volume to [0, 1] using 1%/99% histogram percentiles."""
+    hist = np.bincount(vol.ravel(), minlength=256).astype(np.float64)
+    cdf = np.cumsum(hist) / max(hist.sum(), 1.0)
+    lo = int(np.searchsorted(cdf, 0.01))
+    hi = int(np.searchsorted(cdf, 0.99))
+    if hi - lo < 8:
+        hi = min(255, lo + 8)
+    x = (vol.astype(np.float32) - lo) / float(max(1, hi - lo))
+    return np.clip(x, 0.0, 1.0)
+
+
+def resize_stack(x: np.ndarray, size: int = DEFAULT_IMGSZ) -> np.ndarray:
+    """Resize every XY slice in `(D, H, W)` to `(size, size)` via bilinear interpolation."""
+    d, h, w = x.shape
+    if h == size and w == size:
+        return x
+    out = np.empty((d, size, size), np.float32)
+    for z in range(d):
+        out[z] = cv2.resize(x[z], (size, size), interpolation=cv2.INTER_LINEAR)
+    return out
+
+
+def prepare_stack(vol: np.ndarray, size: int = DEFAULT_IMGSZ) -> np.ndarray:
+    """Normalize and resize a uint8 volume `(D, H, W)` -> contiguous float32 `(D, size, size)`."""
+    return np.ascontiguousarray(resize_stack(normalize_volume(vol), size=size))
+
+
+def raw2label_path(raw_path: str | Path) -> Path:
+    """Map an image `.raw` path (`.../images/<split>/<name>.raw`) to its `.txt` label path (`.../labels/<split>/<name>.txt`)."""
+    p = Path(raw_path)
+    parts = list(p.parts)
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx] == "images":
+            parts[idx] = "labels"
+            return Path(*parts).with_suffix(".txt")
+    return p.with_suffix(".txt")
+
+
+def parse_txt_label(txt_path: Path, depth: int) -> list[tuple[int, int]]:
+    """Parse a YOLO-style `.txt` label file with lines `<cls> <z_first> <z_last>`."""
+    if not txt_path.exists():
+        return []
+    layers: list[tuple[int, int]] = []
+    for line_no, raw_line in enumerate(txt_path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            raise ValueError(f"{txt_path}:{line_no}: expected '<cls> <z_first> <z_last>', got {line!r}")
+        zf, zl = int(float(parts[1])), int(float(parts[2]))
+        if zf > zl:
+            zf, zl = zl, zf
+        if not (0 <= zf <= zl < depth):
+            raise ValueError(f"{txt_path}:{line_no}: layer [{zf}, {zl}] out of bounds 0..{depth - 1}")
+        layers.append((zf, zl))
+    layers.sort()
+    prev_end = -1
+    for zf, zl in layers:
+        if zf <= prev_end:
+            raise ValueError(f"{txt_path}: overlapping layer [{zf}, {zl}] after z={prev_end}")
+        prev_end = zl
+    return layers
+
+
+def scan_raw_dataset(img_dir: str | Path) -> list[dict]:
+    """Scan an images directory (e.g. `images/train`) for `.raw` volumes and pair them with `labels/<split>/*.txt`."""
+    p = Path(img_dir)
+    if not p.exists():
+        raise FileNotFoundError(f"SignalSeq dataset path does not exist: {p}")
+    raw_files = [
+        fp
+        for fp in sorted(p.rglob("*.raw"))
+        if "_result" not in fp.name and RAW_SHAPE_RE.search(fp.name)
+    ]
+    if not raw_files:
+        raise FileNotFoundError(f"No valid `_ROI-WxHxD*.raw` files found under: {p}")
+
+    items: list[dict] = []
+    missing_labels = 0
+    for rp in raw_files:
+        _, _, d = parse_raw_shape(rp)
+        lp = raw2label_path(rp)
+        if not lp.exists():
+            missing_labels += 1
+        layers = parse_txt_label(lp, depth=d)
+        items.append({"raw": str(rp), "label": str(lp), "layers": layers, "depth": d})
+
+    if missing_labels == len(raw_files):
+        raise FileNotFoundError(
+            f"Found {len(raw_files)} .raw volumes in {p}, but 0 corresponding .txt labels in "
+            f"{raw2label_path(raw_files[0]).parent}. Please convert annotations to .txt format first."
+        )
+    return items
+
+
+class SignalSeqDataset(Dataset):
+    """PyTorch Dataset for 3D CT `.raw` volumes with YOLO-style `.txt` Z-interval labels."""
+
+    def __init__(
+        self,
+        img_path: str | Path,
+        train: bool = True,
+        max_len: int = 512,
+        zflip_p: float = 0.5,
+        imgsz: int = DEFAULT_IMGSZ,
+    ):
+        """Initialize SignalSeqDataset from an `images/<split>` directory."""
+        self.img_path = Path(img_path)
+        self.items = scan_raw_dataset(self.img_path)
+        self.train = train
+        self.max_len = int(max_len)
+        self.zflip_p = float(zflip_p)
+        self.imgsz = int(imgsz)
+
+    def __len__(self) -> int:
+        """Return total number of volumes."""
+        return len(self.items)
+
+    @staticmethod
+    def _augment_xy(x: np.ndarray) -> np.ndarray:
+        """Apply consistent XY geometric and intensity augmentations across all Z slices."""
+        k = random.randint(0, 3)
+        x = np.rot90(x, k, axes=(1, 2))
+        if random.random() < 0.5:
+            x = x[:, :, ::-1]
+        dy, dx = random.randint(-3, 3), random.randint(-3, 3)
+        if dy != 0 or dx != 0:
+            _, h, w = x.shape
+            shifted = np.zeros_like(x)
+            y_src = slice(max(0, -dy), min(h, h - dy))
+            y_dst = slice(max(0, dy), min(h, h + dy))
+            x_src = slice(max(0, -dx), min(w, w - dx))
+            x_dst = slice(max(0, dx), min(w, w + dx))
+            shifted[:, y_dst, x_dst] = x[:, y_src, x_src]
+            x = shifted
+        scale, bias = random.uniform(0.85, 1.15), random.uniform(-0.05, 0.05)
+        x = np.clip(x * scale + bias, 0.0, 1.0)
+        x = np.clip(x + np.random.normal(0.0, 0.02, x.shape).astype(np.float32), 0.0, 1.0)
+        return np.ascontiguousarray(x, dtype=np.float32)
+
+    def __getitem__(self, i: int) -> dict:
+        """Load and preprocess volume i with optional training augmentations."""
+        it = self.items[i]
+        vol = load_raw_volume(it["raw"])
+        d = vol.shape[0]
+        layers = list(it["layers"])
+        x = prepare_stack(vol, size=self.imgsz)
+        if self.train:
+            x = self._augment_xy(x)
+            if random.random() < self.zflip_p:
+                x = np.ascontiguousarray(x[::-1])
+                layers = sorted((d - 1 - b, d - 1 - a) for a, b in layers)
+            if d > self.max_len:
+                w0 = random.randint(0, d - self.max_len)
+                x = x[w0 : w0 + self.max_len]
+                layers = [
+                    (max(a - w0, 0), min(b - w0, self.max_len - 1))
+                    for a, b in layers
+                    if b >= w0 and a <= w0 + self.max_len - 1
+                ]
+        return {"x": torch.from_numpy(x), "layers": layers, "d": d, "raw": it["raw"]}
+
+
+def seq_collate_fn(batch: list[dict]) -> dict:
+    """Collate variable-depth volumes into padded tensors `(B, Zmax, H, W)` with valid/mask/heat targets."""
+    b = len(batch)
+    lmax = max(s["x"].shape[0] for s in batch)
+    _, h, w = batch[0]["x"].shape
+    img = torch.zeros(b, lmax, h, w)
+    valid = torch.zeros(b, lmax)
+    mask_t = torch.zeros(b, lmax)
+    heat_t = torch.zeros(b, lmax)
+    idx = torch.arange(lmax, dtype=torch.float32)
+    meta = []
+    for k, s in enumerate(batch):
+        n = s["x"].shape[0]
+        img[k, :n] = s["x"]
+        valid[k, :n] = 1.0
+        for a, bb in s["layers"]:
+            mask_t[k, a : bb + 1] = 1.0
+            c = 0.5 * (a + bb)
+            heat_t[k] = torch.maximum(heat_t[k], torch.exp(-0.5 * ((idx - c) / HEAT_SIGMA) ** 2))
+        heat_t[k] *= valid[k]
+        meta.append({"layers": s["layers"], "d": s["d"], "raw": s["raw"]})
+    return {"img": img, "valid": valid, "mask": mask_t, "heat": heat_t, "meta": meta}

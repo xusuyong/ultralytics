@@ -70,7 +70,8 @@ class YOLO(Model):
                 'pose', 'obb'. Defaults to auto-detection based on model.
             verbose (bool): Display model info on load.
         """
-        from ultralytics import RTDETR
+        from ultralytics import RTDETR, SignalSeq
+        from ultralytics.nn.tasks import SignalSeqModel
 
         path, new_instance = Path(model if isinstance(model, (str, Path)) else ""), None
         yaml = path.suffix.lower() in {".yaml", ".yml"}
@@ -80,6 +81,8 @@ class YOLO(Model):
             new_instance = YOLOE(path, task=task, verbose=verbose)
         elif yaml and "rtdetr" in path.stem:  # if RT-DETR YAML
             new_instance = RTDETR(path)
+        elif yaml and "signalseq" in path.stem:  # if SignalSeq YAML
+            new_instance = SignalSeq(path, verbose=verbose)
         else:
             # Continue with default YOLO initialization
             super().__init__(model=model, task=task, verbose=verbose)
@@ -88,6 +91,8 @@ class YOLO(Model):
                 head = BaseBackend.read_metadata(self.model).get("head", "")
             if "RTDETR" in head:  # if RTDETR head
                 new_instance = RTDETR(self)
+            elif "SignalSeq" in head or isinstance(self.model, SignalSeqModel):  # if SignalSeq model/head
+                new_instance = SignalSeq(self)
             elif isinstance(self.model, (WorldModel, YOLOEModel)):  # route checkpoints by model, not filename
                 new_instance = (YOLOWorld if isinstance(self.model, WorldModel) else YOLOE)(self)
         if new_instance is not None:

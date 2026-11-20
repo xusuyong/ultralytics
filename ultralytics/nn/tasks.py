@@ -53,6 +53,7 @@ from ultralytics.nn.modules import (
     DWConv,
     DWConvTranspose2d,
     Focus,
+    GNConvBlock,
     GhostBottleneck,
     GhostConv,
     HGBlock,
@@ -72,6 +73,7 @@ from ultralytics.nn.modules import (
     Segment,
     Segment26,
     SemanticSegment,
+    SignalSeqHead,
     TorchVision,
     WorldDetect,
     YOLOEDetect,
@@ -1122,6 +1124,103 @@ class RTDETRDetectionModel(DetectionModel):
         return x
 
 
+class SignalSeqModel(BaseModel):
+    """2.5D CT Signal Layer Sequence Localization Model (SignalSeq).
+
+    Encodes each 2D slice of a 3D CT volume `(B, Z, H, W)` through a 2D backbone (e.g. YOLOv8 P3/P4/P5 or lightweight
+    CNN) and aggregates multi-scale slice features along the Z axis via `SignalSeqHead` (dilated 1D TCN + global Z
+    context) to output `(B, 2, Z)` per-slice mask and center logits.
+    """
+
+    def __init__(self, cfg="yolov8s-signalseq.yaml", ch=1, nc=2, verbose=True, freeze_enc_bn=True):
+        """Initialize SignalSeqModel from a YAML configuration or dict."""
+        super().__init__()
+        self.freeze_enc_bn = freeze_enc_bn
+        _initialize_yolo_model(self, cfg, ch, nc, verbose)
+        self.names = {0: "mask", 1: "center"}
+        self.stride = torch.tensor([32.0])
+        initialize_weights(self)
+        if verbose:
+            self.info()
+            LOGGER.info("")
+
+    def train(self, mode: bool = True):
+        """Keep 2D encoder BatchNorm2d statistics in eval mode during training to avoid single-volume batch drift."""
+        super().train(mode)
+        if mode and getattr(self, "freeze_enc_bn", True):
+            for m in self.model[:-1].modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    m.eval()
+        return self
+
+    def forward(self, x, *args, **kwargs):
+        """Forward pass for training (dict batch) or inference (tensor volume)."""
+        if isinstance(x, dict):
+            return self.loss(x, *args, **kwargs)
+        return self.predict(x, *args, **kwargs)
+
+    def predict(self, x, profile=False, augment=False, embed=None, valid=None):
+        """Run 2.5D sequence forward pass on volume tensor x of shape (B, Z, H, W) or (B, Z, C, H, W)."""
+        return self._predict_once(x, profile=profile, embed=embed, valid=valid)
+
+    def _predict_once(self, x, profile=False, embed=None, valid=None):
+        """Flatten (B, Z, H, W) into (B*Z, C, H, W) for the 2D backbone, then restore (B, Z) in SignalSeqHead."""
+        if x.ndim == 5:
+            b, z, c, h, w = x.shape
+        elif x.ndim == 4:
+            b, z, h, w = x.shape
+            c = 1
+        else:
+            raise ValueError(f"SignalSeqModel expects 4D (B, Z, H, W) or 5D (B, Z, C, H, W) input, got {x.shape}")
+
+        first_conv = next((m for m in self.model[:-1].modules() if isinstance(m, nn.Conv2d)), None)
+        in_ch = first_conv.in_channels if first_conv is not None else c
+        x = x.contiguous().reshape(b * z, c, h, w)
+        if c == 1 and in_ch > 1:
+            x = x.expand(-1, in_ch, -1, -1)
+
+        head = self.model[-1]
+        if isinstance(head, SignalSeqHead):
+            head._seq_shape = (b, z)
+            head._valid = valid
+
+        try:
+            y, dt, embeddings = [], [], []
+            embed_set = frozenset(embed) if embed else {-1}
+            max_idx = max(embed_set)
+            for m in self.model:
+                if m.f != -1:
+                    x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]
+                if profile:
+                    self._profile_one_layer(m, x, dt)
+                x = m(x)
+                y.append(x if m.i in self.save else None)
+                if m.i in embed_set:
+                    embeddings.append(torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1))
+                    if m.i == max_idx:
+                        return torch.unbind(torch.cat(embeddings, 1), dim=0)
+            return x
+        finally:
+            if isinstance(head, SignalSeqHead):
+                head._seq_shape = None
+                head._valid = None
+
+    def init_criterion(self):
+        """Initialize the SignalSeq loss function."""
+        from ultralytics.models.signalseq.loss import SignalSeqLoss
+
+        return SignalSeqLoss()
+
+    def loss(self, batch: dict, preds=None):
+        """Compute mask BCE + Dice + center heatmap BCE loss."""
+        if getattr(self, "criterion", None) is None:
+            self.criterion = self.init_criterion()
+        if preds is None:
+            preds = self.predict(batch["img"], valid=batch.get("valid"))
+        return self.criterion(preds, batch)
+
+
+
 class WorldModel(DetectionModel):
     """YOLOv8 World Model.
 
@@ -2097,6 +2196,7 @@ def parse_model(d, ch, verbose=True):
             C2PSA,
             DWConv,
             Focus,
+            GNConvBlock,
             BottleneckCSP,
             C1,
             C2,
@@ -2221,6 +2321,8 @@ def parse_model(d, ch, verbose=True):
             args = [*args[:1], [ch[x] for x in f]]  # c_mid, ch tuple; drops the legacy mode arg old checkpoints store
         elif m is SemanticSegment:
             args.append([ch[x] for x in f])  # nc, ch tuple
+        elif m is SignalSeqHead:
+            args.append([ch[x] for x in f] if isinstance(f, list) else [ch[f]])
         elif m is v10Detect:
             args.append([ch[x] for x in f])
         elif m is ImagePoolingAttn:

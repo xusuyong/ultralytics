@@ -1,0 +1,20 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+
+# Ultralytics Lightweight CNN SignalSeq (2.5D CT Signal Layer Sequence Localization) model
+# Uses a 4-stage GroupNorm 2D slice encoder + SignalSeqHead 1D temporal dilated TCN
+
+# Parameters
+nc: 2 # output channels: 0=mask, 1=center
+channels: 1 # 1-channel grayscale CT slices
+
+# 4-stage GroupNorm slice encoder backbone
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, GNConvBlock, [24, 2]] # 0-P1/2
+  - [-1, 1, GNConvBlock, [48, 2]] # 1-P2/4
+  - [-1, 1, GNConvBlock, [96, 2]] # 2-P3/8
+  - [-1, 1, GNConvBlock, [128, 2]] # 3-P4/16
+
+# SignalSeq 1D temporal dilated TCN head
+head:
+  - [-1, 1, SignalSeqHead, [nc, 128, 128]] # SignalSeqHead(P4) -> (B, 2, Z)

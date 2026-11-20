@@ -1,0 +1,251 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+"""Validator for 2.5D SignalSeq models."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from ultralytics.engine.validator import BaseValidator
+from ultralytics.utils import LOGGER, YAML
+from ultralytics.utils.checks import check_yaml
+
+from .dataset import SignalSeqDataset, seq_collate_fn
+from .postproc import decode_layers, match_layers
+
+
+class SignalSeqMetrics:
+    """Metrics container aligned with Ultralytics BaseValidator interface."""
+
+    def __init__(self) -> None:
+        """Initialize SignalSeq metrics dictionary."""
+        self.results: dict[str, float] = {
+            "metrics/precision": 0.0,
+            "metrics/recall": 0.0,
+            "metrics/within1": 0.0,
+            "metrics/all_layers_ok": 0.0,
+            "metrics/score": 0.0,
+        }
+        self.speed: dict[str, float] = {}
+        self.save_dir: Path | None = None
+
+    @property
+    def keys(self) -> list[str]:
+        """Return metric keys."""
+        return list(self.results.keys())
+
+    @property
+    def results_dict(self) -> dict[str, float]:
+        """Return metric dict including fitness."""
+        return {**self.results, "fitness": self.fitness}
+
+    @property
+    def fitness(self) -> float:
+        """Return primary fitness score (F1 of layers localized within 1 slice)."""
+        return float(self.results.get("metrics/score", 0.0))
+
+
+def resolve_signalseq_data(data_src: str | Path | dict[str, Any]) -> dict[str, Any]:
+    """Resolve a standard Ultralytics data YAML (or dataset root dir) into a normalized dataset dict."""
+    if isinstance(data_src, dict):
+        d = dict(data_src)
+        base = Path(d["path"]).resolve() if d.get("path") else None
+    else:
+        p = Path(str(data_src))
+        if p.is_dir():
+            yaml_candidates = list(p.glob("*.yaml")) + list(p.glob("*.yml"))
+            if yaml_candidates:
+                p = yaml_candidates[0]
+            else:
+                base = p.resolve()
+                d = {
+                    "path": str(base),
+                    "train": str(base / "images" / "train"),
+                    "val": str(base / "images" / "val"),
+                    **({"test": str(base / "images" / "test")} if (base / "images" / "test").exists() else {}),
+                    "nc": 2,
+                    "names": {0: "mask", 1: "center"},
+                }
+                return d
+        yaml_path = Path(check_yaml(str(p))).resolve()
+        d = YAML.load(yaml_path)
+        raw_path = d.get("path")
+        base = Path(raw_path) if raw_path else yaml_path.parent
+        if not base.is_absolute():
+            base = (yaml_path.parent / base).resolve()
+
+    out = dict(d)
+    for split in ("train", "val", "test"):
+        val = d.get(split)
+        if val is None:
+            continue
+        sp = Path(str(val))
+        if not sp.is_absolute() and base is not None:
+            sp = (base / sp).resolve()
+        out[split] = str(sp)
+    out.setdefault("nc", 2)
+    out.setdefault("names", {0: "mask", 1: "center"})
+    return out
+
+
+class SignalSeqValidator(BaseValidator):
+    """Validator for 2.5D SignalSeq models."""
+
+    def __init__(self, dataloader=None, save_dir=None, args=None, _callbacks: dict | None = None) -> None:
+        """Initialize SignalSeqValidator."""
+        super().__init__(dataloader, save_dir, args, _callbacks)
+        self.args.task = "detect"
+        self.metrics = SignalSeqMetrics()
+        self._errs: list[float] = []
+        self._n_gt = 0
+        self._n_pred = 0
+        self._n_tp1 = 0
+        self._vol_ok = 0
+        self._n_vol = 0
+
+    def get_desc(self) -> str:
+        """Return formatted header string for progress bar."""
+        return ("%22s" + "%11s" * 5) % ("Class", "Precision", "Recall", "Within1", "AllOk", "Score")
+
+    def init_metrics(self, model: torch.nn.Module) -> None:
+        """Reset per-epoch accumulators."""
+        self.names = getattr(model, "names", {0: "mask", 1: "center"})
+        self.nc = len(self.names)
+        self._errs = []
+        self._n_gt = 0
+        self._n_pred = 0
+        self._n_tp1 = 0
+        self._vol_ok = 0
+        self._n_vol = 0
+        self.metrics.results = {k: 0.0 for k in self.metrics.results}
+
+    def preprocess(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """Move validation batch tensors to target device."""
+        nb = self.device.type not in {"cpu", "mps"}
+        out = dict(batch)
+        out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
+        for k in ("valid", "mask", "heat"):
+            if k in batch:
+                out[k] = batch[k].to(self.device, non_blocking=nb).float()
+        return out
+
+    def postprocess(self, preds: torch.Tensor) -> torch.Tensor:
+        """Pass raw `(B, 2, Z)` logits directly to update_metrics."""
+        return preds
+
+    def update_metrics(self, preds: torch.Tensor, batch: dict[str, Any]) -> None:
+        """Decode predicted signal layers and accumulate matching metrics."""
+        bsz = preds.shape[0]
+        metas = batch["meta"]
+        valids = batch["valid"]
+        conf = self.args.conf if self.args.conf is not None and self.args.conf > 0.01 else 0.5
+        for k in range(bsz):
+            n = int(valids[k].sum().item())
+            lg = preds[k, :, :n].float()
+            m_prob = torch.sigmoid(lg[0]).cpu().numpy()
+            h_prob = torch.sigmoid(lg[1]).cpu().numpy()
+            pred = decode_layers(m_prob, h_prob, thr_mask=conf)
+            gt_c = [0.5 * (a + b) for a, b in metas[k]["layers"]]
+            pairs = match_layers([p["center"] for p in pred], gt_c, tol=5.0)
+            e = [pe for _, _, pe in pairs]
+            self._errs.extend(e)
+            tp1 = sum(abs(v) <= 1.0 for v in e)
+            self._n_gt += len(gt_c)
+            self._n_pred += len(pred)
+            self._n_tp1 += tp1
+            self._vol_ok += int(len(pred) == len(gt_c) and tp1 == len(gt_c))
+            self._n_vol += 1
+
+    def get_stats(self) -> dict[str, float]:
+        """Compute summary metrics for the completed validation pass."""
+        ae = np.abs(self._errs) if self._errs else np.zeros(1)
+        recall = (len(self._errs) / self._n_gt) if self._n_gt else 0.0
+        precision = (len(self._errs) / self._n_pred) if self._n_pred else 0.0
+        within1 = float((ae <= 1.0).mean()) if self._errs else 0.0
+        all_ok = self._vol_ok / max(self._n_vol, 1)
+        score = 2.0 * self._n_tp1 / max(self._n_gt + self._n_pred, 1)
+        self.metrics.results = {
+            "metrics/precision": precision,
+            "metrics/recall": recall,
+            "metrics/within1": within1,
+            "metrics/all_layers_ok": all_ok,
+            "metrics/score": score,
+        }
+        return self.metrics.results_dict
+
+    def finalize_metrics(self) -> None:
+        """Record speed and save_dir on metrics."""
+        self.metrics.speed = self.speed
+        self.metrics.save_dir = self.save_dir
+
+    def print_results(self) -> None:
+        """Log formatted validation metrics."""
+        r = self.metrics.results
+        LOGGER.info(
+            ("%22s" + "%11.3g" * 5)
+            % (
+                "all",
+                r["metrics/precision"],
+                r["metrics/recall"],
+                r["metrics/within1"],
+                r["metrics/all_layers_ok"],
+                r["metrics/score"],
+            )
+        )
+
+    def build_dataset(self, img_path: str | Path) -> SignalSeqDataset:
+        """Build a validation SignalSeqDataset."""
+        return SignalSeqDataset(img_path, train=False, imgsz=int(self.args.imgsz))
+
+    def get_dataloader(self, dataset_path: str | Path, batch_size: int) -> DataLoader:
+        """Create batch_size=1 validation DataLoader (avoids padding distortion in global Z context)."""
+        ds = self.build_dataset(dataset_path)
+        return DataLoader(
+            ds,
+            batch_size=1,
+            shuffle=False,
+            num_workers=min(getattr(self.args, "workers", 2), 2),
+            collate_fn=seq_collate_fn,
+        )
+
+    def __call__(self, trainer=None, model=None, **kwargs):
+        """Run validation, handling standalone `model.val(data=...)` cleanly for 3D `.raw` datasets."""
+        if trainer is not None:
+            return super().__call__(trainer=trainer, model=model, **kwargs)
+
+        # Standalone validation: resolve data YAML directly without calling 2D check_det_dataset
+        from ultralytics.utils.torch_utils import select_device
+
+        self.training = False
+        self.device = select_device(self.args.device, verbose=False)
+        self.data = resolve_signalseq_data(self.args.data)
+        split_path = self.data.get(self.args.split) or self.data.get("val")
+        self.dataloader = self.dataloader or self.get_dataloader(split_path, batch_size=1)
+
+        if isinstance(model, (str, Path)):
+            from .model import SignalSeq
+
+            model = SignalSeq(model).model
+        model = model.to(self.device).float().eval()
+
+        self.init_metrics(model)
+        with torch.no_grad():
+            for batch in self.dataloader:
+                batch = self.preprocess(batch)
+                preds = model(batch["img"])
+                preds = self.postprocess(preds)
+                self.update_metrics(preds, batch)
+        stats = self.get_stats()
+        self.finalize_metrics()
+        self.print_results()
+        return stats
+
+    def plot_val_samples(self, batch, ni) -> None:
+        """No-op for 2D image grid plotting."""
+
+    def plot_predictions(self, batch, preds, ni) -> None:
+        """No-op for 2D image grid plotting."""

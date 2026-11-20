@@ -25,10 +25,12 @@ __all__ = (
     "Classify",
     "Depth",
     "Detect",
+    "GNConvBlock",
     "Pose",
     "RTDETRDecoder",
     "Segment",
     "SemanticSegment",
+    "SignalSeqHead",
     "YOLOEDetect",
     "YOLOESegment",
     "v10Detect",
@@ -2003,3 +2005,124 @@ class SemanticSegment(nn.Module):
                 return cls.to(torch.uint8 if self.nc <= 256 else torch.int32)
             return y
         return logits
+
+
+class GNConvBlock(nn.Module):
+    """Lightweight 2D slice encoder stage using double Conv2d + GroupNorm + ReLU."""
+
+    def __init__(self, c1: int, c2: int, s: int = 2):
+        """Initialize GNConvBlock with input channels c1, output channels c2, and stride s."""
+        super().__init__()
+        g = 8 if c2 % 8 == 0 else 1
+        self.c1 = nn.Conv2d(c1, c2, 3, s, 1, bias=False)
+        self.gn1 = nn.GroupNorm(g, c2)
+        self.act1 = nn.ReLU(True)
+        self.c2 = nn.Conv2d(c2, c2, 3, 1, 1, bias=False)
+        self.gn2 = nn.GroupNorm(g, c2)
+        self.act2 = nn.ReLU(True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply double GroupNorm-ReLU convolution."""
+        return self.act2(self.gn2(self.c2(self.act1(self.gn1(self.c1(x))))))
+
+
+class ChanNorm1d(nn.Module):
+    """Channel-wise LayerNorm over 1D sequence features (B, C, Z) that is invariant to sequence padding."""
+
+    def __init__(self, c: int):
+        """Initialize ChanNorm1d for c channels."""
+        super().__init__()
+        self.ln = nn.LayerNorm(c)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize along the channel dimension for (B, C, Z) tensors."""
+        return self.ln(x.transpose(1, 2)).transpose(1, 2)
+
+
+class ResTCNBlock(nn.Module):
+    """Residual 1D dilated temporal convolutional block for Z-axis sequence modeling."""
+
+    def __init__(self, c: int, dilation: int):
+        """Initialize ResTCNBlock with channel width c and dilation factor."""
+        super().__init__()
+        self.c1 = nn.Conv1d(c, c, 3, padding=dilation, dilation=dilation)
+        self.n1 = ChanNorm1d(c)
+        self.c2 = nn.Conv1d(c, c, 1)
+        self.n2 = ChanNorm1d(c)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply residual dilated 1D convolution."""
+        y = F.relu(self.n1(self.c1(x)))
+        y = self.n2(self.c2(y))
+        return F.relu(x + y)
+
+
+class SignalSeqHead(nn.Module):
+    """2.5D Signal Layer Sequence localization head.
+
+    Pools multi-scale 2D slice feature maps (avg + max pooling), projects to `feat` dimensions, and applies a
+    multi-scale dilated 1D Temporal Convolutional Network (TCN) with global Z-context along the slice depth axis Z.
+    Outputs per-slice logits of shape `(B, nc, Z)` where `ch0` is layer mask logit and `ch1` is layer center logit.
+    """
+
+    export = False
+    format = None
+
+    def __init__(
+        self,
+        nc: int = 2,
+        feat: int = 128,
+        ch_tcn: int = 128,
+        ch: list[int] | tuple[int, ...] = (),
+        dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128),
+    ):
+        """Initialize SignalSeqHead."""
+        super().__init__()
+        if isinstance(ch, int):
+            ch = (ch,)
+        self.nc = nc
+        self.nl = len(ch)
+        self.feat = feat
+        self.ch_tcn = ch_tcn
+        self.stride = torch.tensor([32.0])
+        self._seq_shape: tuple[int, int] | None = None
+        self._valid: torch.Tensor | None = None
+
+        dim = 2 * sum(ch)
+        self.fc = nn.Linear(dim, feat)
+        self.inp = nn.Conv1d(feat, ch_tcn, 1)
+        self.blocks = nn.ModuleList([ResTCNBlock(ch_tcn, int(d)) for d in dilations])
+        self.ctx_fc = nn.Linear(ch_tcn, ch_tcn)
+        self.out = nn.Conv1d(ch_tcn, nc, 1)
+
+    def forward(self, x: list[torch.Tensor] | torch.Tensor) -> torch.Tensor:
+        """Pool 2D slice features and run 1D temporal convolution along Z to produce (B, nc, Z) logits."""
+        feats = x if isinstance(x, (list, tuple)) else [x]
+        outs = []
+        for f_map in feats:
+            outs.append(f_map.mean((2, 3)))
+            outs.append(f_map.amax((2, 3)))
+        f = F.relu(self.fc(torch.cat(outs, 1)))  # (B*Z, feat)
+
+        if self._seq_shape is not None:
+            b, z = self._seq_shape
+        else:
+            b, z = f.shape[0], 1
+        f = f.reshape(b, z, -1).transpose(1, 2)  # (B, feat, Z)
+
+        valid = self._valid
+        if valid is not None:
+            v = valid.unsqueeze(1)  # (B, 1, Z)
+            hid = self.inp(f) * v
+            for blk in self.blocks:
+                hid = blk(hid) * v
+            ctx = (hid * v).sum(2) / v.sum(2).clamp(min=1.0)
+            hid = (hid + self.ctx_fc(ctx).unsqueeze(-1)) * v
+        else:
+            hid = self.inp(f)
+            for blk in self.blocks:
+                hid = blk(hid)
+            ctx = hid.mean(2)
+            hid = hid + self.ctx_fc(ctx).unsqueeze(-1)
+        return self.out(hid)
+

@@ -1,0 +1,198 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+"""Trainer for 2.5D SignalSeq models."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+
+from ultralytics.engine.trainer import BaseTrainer
+from ultralytics.nn.modules import SignalSeqHead
+from ultralytics.nn.tasks import SignalSeqModel, load_checkpoint
+from ultralytics.utils import DEFAULT_CFG, LOGGER, RANK
+from ultralytics.utils.torch_utils import strip_optimizer, unwrap_model
+
+from .dataset import DEFAULT_IMGSZ, SignalSeqDataset, seq_collate_fn
+from .val import SignalSeqValidator, resolve_signalseq_data
+
+
+class _SeqDataLoader(DataLoader):
+    """DataLoader wrapper providing a no-op `.reset()` for BaseTrainer._do_train compatibility."""
+
+    def reset(self) -> None:
+        """No-op reset hook."""
+
+
+class SignalSeqTrainer(BaseTrainer):
+    """Trainer for 2.5D SignalSeq models inheriting Ultralytics BaseTrainer."""
+
+    _EXTRA_KEYS = ("max_len", "no_zflip", "freeze_enc", "freeze_enc_bn")
+
+    def __init__(
+        self,
+        cfg=DEFAULT_CFG,
+        overrides: dict[str, Any] | None = None,
+        _callbacks: dict | None = None,
+    ) -> None:
+        """Initialize SignalSeqTrainer."""
+        overrides = dict(overrides or {})
+        self.seq_opts = {k: overrides.pop(k) for k in self._EXTRA_KEYS if k in overrides}
+
+        overrides.setdefault("task", "detect")
+        overrides.setdefault("imgsz", DEFAULT_IMGSZ)
+        overrides.setdefault("channels_last", False)
+        overrides.setdefault("multi_scale", 0.0)
+        overrides.setdefault("warmup_epochs", 1.0)
+        overrides.setdefault("lr0", 1e-3)
+        overrides.setdefault("model", "yolov8s-signalseq.yaml")
+
+        super().__init__(cfg, overrides, _callbacks)
+        # Keep accumulate=1 for small volume batch sizes (e.g. batch=2)
+        self.args.nbs = self.args.batch
+
+    def get_dataset(self) -> dict[str, Any]:
+        """Parse standard Ultralytics data YAML (`images/train` + `labels/train`, `images/val` + `labels/val`)."""
+        return resolve_signalseq_data(self.args.data)
+
+    def set_model_attributes(self) -> None:
+        """Attach class names to the model."""
+        self.model.names = self.data.get("names", {0: "mask", 1: "center"})
+
+    def get_model(
+        self,
+        cfg: str | dict | None = None,
+        weights: torch.nn.Module | str | None = None,
+        verbose: bool = True,
+    ) -> SignalSeqModel:
+        """Build a SignalSeqModel from YAML/dict config and optionally load pretrained weights."""
+        freeze_enc_bn = bool(self.seq_opts.get("freeze_enc_bn", True))
+        model = SignalSeqModel(
+            cfg=cfg or "yolov8s-signalseq.yaml",
+            ch=1,
+            nc=2,
+            verbose=verbose and RANK in {-1, 0},
+            freeze_enc_bn=freeze_enc_bn,
+        )
+        if weights is not None:
+            if isinstance(weights, (str,)):
+                weights, _ = load_checkpoint(weights)
+            model.load(weights, verbose=verbose and RANK in {-1, 0})
+        return model
+
+    def _setup_train(self) -> None:
+        """Configure training and optionally freeze the 2D encoder backbone."""
+        super()._setup_train()
+        LOGGER.info(f"SignalSeqTrainer: batch={self.batch_size}, accumulate={self.accumulate}, nbs={self.args.nbs}")
+        if self.seq_opts.get("freeze_enc", False):
+            m = unwrap_model(self.model)
+            for p in m.model[:-1].parameters():
+                p.requires_grad = False
+            LOGGER.info("SignalSeqTrainer: frozen 2D encoder backbone (model[:-1]); training SignalSeqHead only.")
+
+    def build_optimizer(
+        self,
+        model: nn.Module,
+        name: str = "auto",
+        lr: float = 0.001,
+        momentum: float = 0.9,
+        decay: float = 1e-5,
+        iterations: float = 1e5,
+    ):
+        """Build optimizer with differential learning rate (0.1x for 2D backbone with frozen BN, 1.0x for TCN head)."""
+        m = unwrap_model(model)
+        has_bn = any(isinstance(mod, nn.BatchNorm2d) for mod in m.model[:-1].modules())
+        enc_mult = 0.1 if (has_bn and getattr(m, "freeze_enc_bn", True)) else 1.0
+
+        enc_params = [p for p in m.model[:-1].parameters() if p.requires_grad]
+        head_params = [p for p in m.model[-1].parameters() if p.requires_grad]
+
+        groups = []
+        if enc_params:
+            groups.append({"params": enc_params, "lr": lr * enc_mult, "weight_decay": decay})
+        if head_params:
+            groups.append({"params": head_params, "lr": lr, "weight_decay": decay})
+
+        opt_name = "AdamW" if name == "auto" else name
+        if opt_name == "AdamW":
+            opt = torch.optim.AdamW(groups, lr=lr, betas=(momentum, 0.999), weight_decay=decay)
+        elif opt_name == "SGD":
+            opt = torch.optim.SGD(groups, lr=lr, momentum=momentum, nesterov=True, weight_decay=decay)
+        else:
+            opt = torch.optim.AdamW(groups, lr=lr, weight_decay=decay)
+        LOGGER.info(f"optimizer: {type(opt).__name__}(lr={lr}, enc_lr={lr * enc_mult:.6g}, weight_decay={decay})")
+        return opt
+
+    def build_dataset(self, img_path: str, mode: str = "train", batch=None) -> SignalSeqDataset:
+        """Build SignalSeqDataset for train or val split."""
+        is_train = mode == "train"
+        max_len = int(self.seq_opts.get("max_len", 512))
+        zflip_p = 0.0 if (not is_train or self.seq_opts.get("no_zflip", False)) else 0.5
+        return SignalSeqDataset(
+            img_path,
+            train=is_train,
+            max_len=max_len,
+            zflip_p=zflip_p,
+            imgsz=int(self.args.imgsz),
+        )
+
+    def get_dataloader(self, dataset_path: str, batch_size: int = 2, rank: int = 0, mode: str = "train"):
+        """Build train or val DataLoader for variable-depth 3D volumes."""
+        ds = self.build_dataset(dataset_path, mode=mode, batch=batch_size)
+        is_train = mode == "train"
+        return _SeqDataLoader(
+            ds,
+            batch_size=batch_size if is_train else 1,
+            shuffle=is_train,
+            num_workers=self.args.workers if is_train else min(self.args.workers, 2),
+            collate_fn=seq_collate_fn,
+            drop_last=is_train and len(ds) >= batch_size,
+            pin_memory=self.device.type == "cuda",
+        )
+
+    def preprocess_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """Move training batch tensors to device."""
+        nb = self.device.type not in {"cpu", "mps"}
+        out = dict(batch)
+        out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
+        for k in ("valid", "mask", "heat"):
+            if k in batch:
+                out[k] = batch[k].to(self.device, non_blocking=nb).float()
+        return out
+
+    def progress_string(self) -> str:
+        """Return formatted table header for training progress bar."""
+        return ("\n" + "%11s" * (4 + len(self.loss_names))) % (
+            "Epoch",
+            "GPU_mem",
+            *self.loss_names,
+            "Batch",
+            "Size",
+        )
+
+    def get_validator(self) -> SignalSeqValidator:
+        """Return SignalSeqValidator and set loss component names."""
+        self.loss_names = ("mask_loss", "dice_loss", "center_loss")
+        return SignalSeqValidator(self.test_loader, save_dir=self.save_dir, args=self.args, _callbacks=self.callbacks)
+
+    def final_eval(self) -> None:
+        """Run final evaluation on `best.pt` using SignalSeqValidator without 2D AutoBackend."""
+        ckpt_path = self.best if self.best.exists() else None
+        if RANK in {-1, 0}:
+            ckpt = strip_optimizer(self.last) if self.last.exists() else {}
+            if ckpt_path:
+                strip_optimizer(self.best, updates={"train_results": ckpt.get("train_results")})
+        if ckpt_path:
+            LOGGER.info(f"\nValidating {ckpt_path}...")
+            ck = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+            eval_model = (ck.get("ema") or ck.get("model")).to(self.device).float()
+            self.ema.ema.load_state_dict(eval_model.state_dict())
+            self.validator.args.plots = self.args.plots
+            self.validator.args.compile = False
+            self.metrics = self.validator(trainer=self)
+            self.metrics.pop("fitness", None)
+            self.epoch += 1
+            self.run_callbacks("on_fit_epoch_end")
+            self.epoch -= 1
