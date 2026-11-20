@@ -160,6 +160,7 @@ class SignalSeq(Model):
             ckpt = self.trainer.best if self.trainer.best.exists() else self.trainer.last
             if ckpt.exists():
                 self.model, self.ckpt = load_checkpoint(ckpt)
+                self.ckpt_path = str(ckpt)
                 self.predictor = None
                 self.overrides = self._reset_ckpt_args(self.model.args)
                 self.overrides["model"] = str(ckpt)
@@ -206,8 +207,8 @@ class SignalSeq(Model):
             imgsz = int(m_imgsz if isinstance(m_imgsz, int) else m_imgsz[0])
 
         src_path = Path(
-            self.ckpt_path
-            or getattr(self.model, "pt_path", None)
+            getattr(self.model, "pt_path", None)
+            or self.ckpt_path
             or self.overrides.get("model")
             or "signalseq.pt"
         )

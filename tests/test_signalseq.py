@@ -406,6 +406,12 @@ class TestOnnxAndEndToEnd:
         )
         best_pt = model.trainer.best
         assert best_pt.exists()
+        assert Path(model.ckpt_path) == best_pt
+
+        # Exporting right after train() must write next to best.pt (not next to initial pretrained weights)
+        exported_after_train = Path(model.export(format="onnx", imgsz=32, z=24, dynamic=True))
+        assert exported_after_train == best_pt.with_suffix(".onnx")
+        assert exported_after_train.exists()
 
         # Reload with YOLO() to verify checkpoint auto-routing
         reloaded = YOLO(str(best_pt))
