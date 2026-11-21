@@ -2087,8 +2087,19 @@ class SignalSeqHead(nn.Module):
         self.stride = torch.tensor([32.0])
         self._seq_shape: tuple[int, int] | None = None
         self._valid: torch.Tensor | None = None
+        self._last_attn: torch.Tensor | None = None
 
-        dim = 2 * sum(ch)
+        c_hi = ch[0]
+        c_mid = min(32, max(8, c_hi // 2))
+        g_mid = 8 if c_mid % 8 == 0 else 1
+        self.attn_head = nn.Sequential(
+            nn.Conv2d(c_hi, c_mid, 3, padding=1, bias=False),
+            nn.GroupNorm(g_mid, c_mid),
+            nn.ReLU(True),
+            nn.Conv2d(c_mid, 1, 1),
+        )
+
+        dim = 3 * sum(ch)
         self.fc = nn.Linear(dim, feat)
         self.inp = nn.Conv1d(feat, ch_tcn, 1)
         self.blocks = nn.ModuleList([ResTCNBlock(ch_tcn, int(d)) for d in dilations])
@@ -2096,10 +2107,20 @@ class SignalSeqHead(nn.Module):
         self.out = nn.Conv1d(ch_tcn, nc, 1)
 
     def forward(self, x: list[torch.Tensor] | torch.Tensor) -> torch.Tensor:
-        """Pool 2D slice features and run 1D temporal convolution along Z to produce (B, nc, Z) logits."""
+        """Pool 2D slice features with learned spatial attention and run 1D TCN along Z to produce (B, nc, Z) logits."""
         feats = x if isinstance(x, (list, tuple)) else [x]
+        attn_logit = self.attn_head(feats[0])  # (B*Z, 1, H0, W0)
+        attn = torch.sigmoid(attn_logit)
+
         outs = []
         for f_map in feats:
+            a = (
+                attn
+                if f_map.shape[-2:] == attn.shape[-2:]
+                else F.interpolate(attn, size=f_map.shape[-2:], mode="bilinear", align_corners=False)
+            )
+            f_attn = (f_map * a).sum((2, 3)) / a.sum((2, 3)).clamp(min=1e-4)
+            outs.append(f_attn)
             outs.append(f_map.mean((2, 3)))
             outs.append(f_map.amax((2, 3)))
         f = F.relu(self.fc(torch.cat(outs, 1)))  # (B*Z, feat)
@@ -2108,6 +2129,8 @@ class SignalSeqHead(nn.Module):
             b, z = self._seq_shape
         else:
             b, z = f.shape[0], 1
+        if not self.export:
+            self._last_attn = attn_logit.squeeze(1).reshape(b, z, attn_logit.shape[2], attn_logit.shape[3])
         f = f.reshape(b, z, -1).transpose(1, 2)  # (B, feat, Z)
 
         valid = self._valid

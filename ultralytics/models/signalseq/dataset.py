@@ -92,30 +92,54 @@ def raw2label_path(raw_path: str | Path) -> Path:
     return p.with_suffix(".txt")
 
 
-def parse_txt_label(txt_path: Path, depth: int) -> list[tuple[int, int]]:
-    """Parse a YOLO-style `.txt` label file with lines `<cls> <z_first> <z_last>`."""
+NormBox = tuple[float, float, float, float]
+LayerRoi = tuple[NormBox, NormBox] | None
+
+
+def parse_txt_label_with_roi(txt_path: Path, depth: int) -> tuple[list[tuple[int, int]], list[LayerRoi]]:
+    """Parse a YOLO-style `.txt` label file with optional normalized xianluquan start/end ROI boxes.
+
+    Supported line formats:
+      - 3 cols: `<cls> <z_first> <z_last>`
+      - 11 cols: `<cls> <z_first> <z_last> <x1_f> <y1_f> <x2_f> <y2_f> <x1_l> <y1_l> <x2_l> <y2_l>`
+    """
     if not txt_path.exists():
-        return []
-    layers: list[tuple[int, int]] = []
+        return [], []
+    entries: list[tuple[int, int, LayerRoi]] = []
     for line_no, raw_line in enumerate(txt_path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw_line.strip()
         if not line:
             continue
         parts = line.split()
         if len(parts) < 3:
-            raise ValueError(f"{txt_path}:{line_no}: expected '<cls> <z_first> <z_last>', got {line!r}")
+            raise ValueError(f"{txt_path}:{line_no}: expected '<cls> <z_first> <z_last> [8 box coords]', got {line!r}")
         zf, zl = int(float(parts[1])), int(float(parts[2]))
+        roi: LayerRoi = None
+        if len(parts) >= 11:
+            bf = tuple(max(0.0, min(1.0, float(v))) for v in parts[3:7])
+            bl = tuple(max(0.0, min(1.0, float(v))) for v in parts[7:11])
+            bf = (min(bf[0], bf[2]), min(bf[1], bf[3]), max(bf[0], bf[2]), max(bf[1], bf[3]))
+            bl = (min(bl[0], bl[2]), min(bl[1], bl[3]), max(bl[0], bl[2]), max(bl[1], bl[3]))
+            roi = (bf, bl)
         if zf > zl:
             zf, zl = zl, zf
+            if roi is not None:
+                roi = (roi[1], roi[0])
         if not (0 <= zf <= zl < depth):
             raise ValueError(f"{txt_path}:{line_no}: layer [{zf}, {zl}] out of bounds 0..{depth - 1}")
-        layers.append((zf, zl))
-    layers.sort()
+        entries.append((zf, zl, roi))
+    entries.sort(key=lambda e: (e[0], e[1]))
     prev_end = -1
-    for zf, zl in layers:
+    for zf, zl, _ in entries:
         if zf <= prev_end:
             raise ValueError(f"{txt_path}: overlapping layer [{zf}, {zl}] after z={prev_end}")
         prev_end = zl
+    return [(zf, zl) for zf, zl, _ in entries], [r for _, _, r in entries]
+
+
+def parse_txt_label(txt_path: Path, depth: int) -> list[tuple[int, int]]:
+    """Parse a YOLO-style `.txt` label file with lines `<cls> <z_first> <z_last> [box...]`."""
+    layers, _ = parse_txt_label_with_roi(txt_path, depth)
     return layers
 
 
@@ -139,8 +163,8 @@ def scan_raw_dataset(img_dir: str | Path) -> list[dict]:
         lp = raw2label_path(rp)
         if not lp.exists():
             missing_labels += 1
-        layers = parse_txt_label(lp, depth=d)
-        items.append({"raw": str(rp), "label": str(lp), "layers": layers, "depth": d})
+        layers, rois = parse_txt_label_with_roi(lp, depth=d)
+        items.append({"raw": str(rp), "label": str(lp), "layers": layers, "rois": rois, "depth": d})
 
     if missing_labels == len(raw_files):
         raise FileNotFoundError(
@@ -150,8 +174,43 @@ def scan_raw_dataset(img_dir: str | Path) -> list[dict]:
     return items
 
 
+def _transform_norm_box(
+    box: NormBox,
+    rot_k: int,
+    hflip: bool,
+    dy: int,
+    dx: int,
+    h: int,
+    w: int,
+) -> NormBox:
+    """Apply the exact same XY rot90 + hflip + shift augmentation to a normalized box (x1, y1, x2, y2)."""
+    x1, y1, x2, y2 = box
+    k = rot_k % 4
+    if k == 1:
+        x1, y1, x2, y2 = y1, 1.0 - x2, y2, 1.0 - x1
+    elif k == 2:
+        x1, y1, x2, y2 = 1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1
+    elif k == 3:
+        x1, y1, x2, y2 = 1.0 - y2, x1, 1.0 - y1, x2
+    if hflip:
+        x1, x2 = 1.0 - x2, 1.0 - x1
+    if dy != 0 or dx != 0:
+        sx, sy = dx / float(max(1, w)), dy / float(max(1, h))
+        x1 = max(0.0, min(1.0, x1 + sx))
+        x2 = max(0.0, min(1.0, x2 + sx))
+        y1 = max(0.0, min(1.0, y1 + sy))
+        y2 = max(0.0, min(1.0, y2 + sy))
+    return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+
+def _interp_box(bf: NormBox, bl: NormBox, t: float) -> NormBox:
+    """Linearly interpolate two normalized boxes with t in [0, 1]."""
+    t = max(0.0, min(1.0, float(t)))
+    return tuple((1.0 - t) * a + t * b for a, b in zip(bf, bl))  # type: ignore[return-value]
+
+
 class SignalSeqDataset(Dataset):
-    """PyTorch Dataset for 3D CT `.raw` volumes with YOLO-style `.txt` Z-interval labels."""
+    """PyTorch Dataset for 3D CT `.raw` volumes with YOLO-style `.txt` Z-interval and optional ROI box labels."""
 
     def __init__(
         self,
@@ -174,15 +233,16 @@ class SignalSeqDataset(Dataset):
         return len(self.items)
 
     @staticmethod
-    def _augment_xy(x: np.ndarray) -> np.ndarray:
-        """Apply consistent XY geometric and intensity augmentations across all Z slices."""
+    def _augment_xy(x: np.ndarray, rois: list[LayerRoi] | None = None):
+        """Apply consistent XY geometric and intensity augmentations across all Z slices (and optional ROI boxes)."""
         k = random.randint(0, 3)
         x = np.rot90(x, k, axes=(1, 2))
-        if random.random() < 0.5:
+        hflip = random.random() < 0.5
+        if hflip:
             x = x[:, :, ::-1]
         dy, dx = random.randint(-3, 3), random.randint(-3, 3)
+        _, h, w = x.shape
         if dy != 0 or dx != 0:
-            _, h, w = x.shape
             shifted = np.zeros_like(x)
             y_src = slice(max(0, -dy), min(h, h - dy))
             y_dst = slice(max(0, dy), min(h, h + dy))
@@ -193,7 +253,19 @@ class SignalSeqDataset(Dataset):
         scale, bias = random.uniform(0.85, 1.15), random.uniform(-0.05, 0.05)
         x = np.clip(x * scale + bias, 0.0, 1.0)
         x = np.clip(x + np.random.normal(0.0, 0.02, x.shape).astype(np.float32), 0.0, 1.0)
-        return np.ascontiguousarray(x, dtype=np.float32)
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        if rois is None:
+            return x
+        aug_rois: list[LayerRoi] = [
+            None
+            if r is None
+            else (
+                _transform_norm_box(r[0], k, hflip, dy, dx, h, w),
+                _transform_norm_box(r[1], k, hflip, dy, dx, h, w),
+            )
+            for r in rois
+        ]
+        return x, aug_rois
 
     @staticmethod
     def _sample_crop_start(d: int, max_len: int, layers: list[tuple[int, int]]) -> int:
@@ -225,42 +297,84 @@ class SignalSeqDataset(Dataset):
         vol = load_raw_volume(it["raw"])
         d = vol.shape[0]
         layers = list(it["layers"])
+        rois = list(it.get("rois", [None] * len(layers)))
         x = prepare_stack(vol, size=self.imgsz)
         if self.train:
-            x = self._augment_xy(x)
+            x, rois = self._augment_xy(x, rois)
             if random.random() < self.zflip_p:
                 x = np.ascontiguousarray(x[::-1])
-                layers = sorted((d - 1 - b, d - 1 - a) for a, b in layers)
+                paired = sorted(
+                    ((d - 1 - b, d - 1 - a, None if r is None else (r[1], r[0])) for (a, b), r in zip(layers, rois)),
+                    key=lambda t: (t[0], t[1]),
+                )
+                layers = [(a, b) for a, b, _ in paired]
+                rois = [r for _, _, r in paired]
             if d > self.max_len:
                 w0 = self._sample_crop_start(d, self.max_len, layers)
+                w1 = w0 + self.max_len - 1
                 x = x[w0 : w0 + self.max_len]
-                layers = [
-                    (max(a - w0, 0), min(b - w0, self.max_len - 1))
-                    for a, b in layers
-                    if b >= w0 and a <= w0 + self.max_len - 1
-                ]
-        return {"x": torch.from_numpy(x), "layers": layers, "d": d, "raw": it["raw"]}
+                new_layers: list[tuple[int, int]] = []
+                new_rois: list[LayerRoi] = []
+                for (a, b), r in zip(layers, rois):
+                    if b < w0 or a > w1:
+                        continue
+                    ca, cb = max(a, w0), min(b, w1)
+                    if r is not None:
+                        span = max(1, b - a)
+                        bf = _interp_box(r[0], r[1], (ca - a) / span)
+                        bl = _interp_box(r[0], r[1], (cb - a) / span)
+                        new_rois.append((bf, bl))
+                    else:
+                        new_rois.append(None)
+                    new_layers.append((ca - w0, cb - w0))
+                layers, rois = new_layers, new_rois
+        return {"x": torch.from_numpy(x), "layers": layers, "rois": rois, "d": d, "raw": it["raw"]}
 
 
 def seq_collate_fn(batch: list[dict]) -> dict:
-    """Collate variable-depth volumes into padded tensors `(B, Zmax, H, W)` with valid/mask/heat targets."""
+    """Collate variable-depth volumes into padded tensors `(B, Zmax, H, W)` with valid/mask/heat/roi targets."""
     b = len(batch)
     lmax = max(s["x"].shape[0] for s in batch)
     _, h, w = batch[0]["x"].shape
+    hf, wf = max(1, h // 8), max(1, w // 8)
     img = torch.zeros(b, lmax, h, w)
     valid = torch.zeros(b, lmax)
     mask_t = torch.zeros(b, lmax)
     heat_t = torch.zeros(b, lmax)
+    roi_mask = torch.zeros(b, lmax, hf, wf)
+    roi_valid = torch.zeros(b, lmax)
     idx = torch.arange(lmax, dtype=torch.float32)
     meta = []
     for k, s in enumerate(batch):
         n = s["x"].shape[0]
         img[k, :n] = s["x"]
         valid[k, :n] = 1.0
-        for a, bb in s["layers"]:
+        layers = s["layers"]
+        rois = s.get("rois") or [None] * len(layers)
+        has_roi = (len(layers) == 0) or all(r is not None for r in rois)
+        if has_roi:
+            roi_valid[k, :n] = 1.0
+        for (a, bb), r in zip(layers, rois):
             mask_t[k, a : bb + 1] = 1.0
             c = 0.5 * (a + bb)
             heat_t[k] = torch.maximum(heat_t[k], torch.exp(-0.5 * ((idx - c) / HEAT_SIGMA) ** 2))
+            if has_roi and r is not None:
+                span = max(1, bb - a)
+                for z in range(a, bb + 1):
+                    bx1, by1, bx2, by2 = _interp_box(r[0], r[1], (z - a) / span)
+                    ix1 = max(0, min(wf - 1, int(np.floor(bx1 * wf))))
+                    iy1 = max(0, min(hf - 1, int(np.floor(by1 * hf))))
+                    ix2 = max(ix1 + 1, min(wf, int(np.ceil(bx2 * wf))))
+                    iy2 = max(iy1 + 1, min(hf, int(np.ceil(by2 * hf))))
+                    roi_mask[k, z, iy1:iy2, ix1:ix2] = 1.0
         heat_t[k] *= valid[k]
-        meta.append({"layers": s["layers"], "d": s["d"], "raw": s["raw"]})
-    return {"img": img, "valid": valid, "mask": mask_t, "heat": heat_t, "meta": meta}
+        meta.append({"layers": layers, "d": s["d"], "raw": s["raw"]})
+    return {
+        "img": img,
+        "valid": valid,
+        "mask": mask_t,
+        "heat": heat_t,
+        "roi_mask": roi_mask,
+        "roi_valid": roi_valid,
+        "meta": meta,
+    }

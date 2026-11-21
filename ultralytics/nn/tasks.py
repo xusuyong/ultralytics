@@ -1183,6 +1183,7 @@ class SignalSeqModel(BaseModel):
         if isinstance(head, SignalSeqHead):
             head._seq_shape = (b, z)
             head._valid = valid
+            head._last_attn = None
 
         try:
             y, dt, embeddings = [], [], []
@@ -1212,12 +1213,18 @@ class SignalSeqModel(BaseModel):
         return SignalSeqLoss()
 
     def loss(self, batch: dict, preds=None):
-        """Compute mask BCE + Dice + center heatmap BCE loss."""
+        """Compute mask BCE + Dice + center heatmap BCE + box-supervised spatial attention ROI loss."""
         if getattr(self, "criterion", None) is None:
             self.criterion = self.init_criterion()
         if preds is None:
             preds = self.predict(batch["img"], valid=batch.get("valid"))
-        return self.criterion(preds, batch)
+        head = self.model[-1]
+        attn_logits = getattr(head, "_last_attn", None)
+        try:
+            return self.criterion(preds, batch, attn_logits=attn_logits)
+        finally:
+            if hasattr(head, "_last_attn"):
+                head._last_attn = None
 
 
 

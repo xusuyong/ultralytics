@@ -156,7 +156,7 @@ class SignalSeqTrainer(BaseTrainer):
         nb = self.device.type not in {"cpu", "mps"}
         out = dict(batch)
         out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
-        for k in ("valid", "mask", "heat"):
+        for k in ("valid", "mask", "heat", "roi_mask", "roi_valid"):
             if k in batch:
                 out[k] = batch[k].to(self.device, non_blocking=nb).float()
         return out
@@ -173,7 +173,7 @@ class SignalSeqTrainer(BaseTrainer):
 
     def get_validator(self) -> SignalSeqValidator:
         """Return SignalSeqValidator and set loss component names."""
-        self.loss_names = ("mask_loss", "dice_loss", "center_loss")
+        self.loss_names = ("mask_loss", "dice_loss", "center_loss", "roi_loss")
         return SignalSeqValidator(self.test_loader, save_dir=self.save_dir, args=self.args, _callbacks=self.callbacks)
 
     def final_eval(self) -> None:

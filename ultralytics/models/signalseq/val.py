@@ -128,7 +128,7 @@ class SignalSeqValidator(BaseValidator):
         nb = self.device.type not in {"cpu", "mps"}
         out = dict(batch)
         out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
-        for k in ("valid", "mask", "heat"):
+        for k in ("valid", "mask", "heat", "roi_mask", "roi_valid"):
             if k in batch:
                 out[k] = batch[k].to(self.device, non_blocking=nb).float()
         return out

@@ -290,10 +290,15 @@ class TestModelForward:
         }
         batch["mask"][0, 5:10] = 1.0
         batch["heat"][0, 7] = 1.0
+        batch["roi_mask"] = torch.zeros(2, 20, 8, 8)
+        batch["roi_mask"][0, 5:10, 2:6, 2:6] = 1.0
+        batch["roi_valid"] = torch.ones(2, 20)
         loss, parts = model(batch)
         assert loss.ndim == 0 and torch.isfinite(loss)
-        assert set(parts.keys()) == {"mask_loss", "dice_loss", "center_loss"}
+        assert set(parts.keys()) == {"mask_loss", "dice_loss", "center_loss", "roi_loss"}
+        assert float(parts["roi_loss"]) > 0.0
         loss.backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.model[-1].attn_head.parameters())
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
 
     def test_padding_mask_invariance(self):
