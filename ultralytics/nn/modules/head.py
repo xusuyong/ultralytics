@@ -2088,6 +2088,7 @@ class SignalSeqHead(nn.Module):
         self._seq_shape: tuple[int, int] | None = None
         self._valid: torch.Tensor | None = None
         self._last_attn: torch.Tensor | None = None
+        self._last_attn_prob: torch.Tensor | None = None
 
         c_hi = ch[0]
         c_mid = min(32, max(8, c_hi // 2))
@@ -2111,14 +2112,12 @@ class SignalSeqHead(nn.Module):
         feats = x if isinstance(x, (list, tuple)) else [x]
         attn_logit = self.attn_head(feats[0])  # (B*Z, 1, H0, W0)
         attn = torch.sigmoid(attn_logit)
+        # Floor pooling weight at 0.05 so background frames (attn ~ 0) degrade smoothly to uniform average
+        pool_attn = 0.05 + 0.95 * attn
 
         outs = []
         for f_map in feats:
-            a = (
-                attn
-                if f_map.shape[-2:] == attn.shape[-2:]
-                else F.interpolate(attn, size=f_map.shape[-2:], mode="bilinear", align_corners=False)
-            )
+            a = pool_attn if f_map.shape[-2:] == pool_attn.shape[-2:] else F.adaptive_avg_pool2d(pool_attn, f_map.shape[-2:])
             f_attn = (f_map * a).sum((2, 3)) / a.sum((2, 3)).clamp(min=1e-4)
             outs.append(f_attn)
             outs.append(f_map.mean((2, 3)))
@@ -2130,7 +2129,9 @@ class SignalSeqHead(nn.Module):
         else:
             b, z = f.shape[0], 1
         if not self.export:
-            self._last_attn = attn_logit.squeeze(1).reshape(b, z, attn_logit.shape[2], attn_logit.shape[3])
+            h0, w0 = attn_logit.shape[2], attn_logit.shape[3]
+            self._last_attn = attn_logit.squeeze(1).reshape(b, z, h0, w0)
+            self._last_attn_prob = attn.detach().squeeze(1).reshape(b, z, h0, w0)
         f = f.reshape(b, z, -1).transpose(1, 2)  # (B, feat, Z)
 
         valid = self._valid

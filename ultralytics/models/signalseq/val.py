@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from ultralytics.engine.validator import BaseValidator
@@ -29,6 +30,7 @@ class SignalSeqMetrics:
             "metrics/within1": 0.0,
             "metrics/all_layers_ok": 0.0,
             "metrics/score": 0.0,
+            "metrics/roi_iou": 0.0,
         }
         self.speed: dict[str, float] = {}
         self.save_dir: Path | None = None
@@ -106,21 +108,25 @@ class SignalSeqValidator(BaseValidator):
         self._n_tp1 = 0
         self._vol_ok = 0
         self._n_vol = 0
+        self._roi_ious: list[float] = []
+        self._model_ref: torch.nn.Module | None = None
 
     def get_desc(self) -> str:
         """Return formatted header string for progress bar."""
-        return ("%22s" + "%11s" * 5) % ("Class", "Precision", "Recall", "Within1", "AllOk", "Score")
+        return ("%22s" + "%11s" * 6) % ("Class", "Precision", "Recall", "Within1", "AllOk", "Score", "RoiIoU")
 
     def init_metrics(self, model: torch.nn.Module) -> None:
         """Reset per-epoch accumulators."""
         self.names = getattr(model, "names", {0: "mask", 1: "center"})
         self.nc = len(self.names)
+        self._model_ref = model
         self._errs = []
         self._n_gt = 0
         self._n_pred = 0
         self._n_tp1 = 0
         self._vol_ok = 0
         self._n_vol = 0
+        self._roi_ious = []
         self.metrics.results = {k: 0.0 for k in self.metrics.results}
 
     def preprocess(self, batch: dict[str, Any]) -> dict[str, Any]:
@@ -160,6 +166,29 @@ class SignalSeqValidator(BaseValidator):
             self._vol_ok += int(len(pred) == len(gt_c) and tp1 == len(gt_c))
             self._n_vol += 1
 
+        # Evaluate spatial attention localization IoU on in-layer frames
+        head = self._model_ref.model[-1] if (self._model_ref is not None and hasattr(self._model_ref, "model")) else None
+        attn_prob = getattr(head, "_last_attn_prob", None)
+        if attn_prob is not None and "roi_mask" in batch and "mask" in batch:
+            roi_mask = batch["roi_mask"]
+            roi_valid = batch.get("roi_valid", valids)
+            in_layer = (batch["mask"] > 0.5) & (roi_valid > 0.5) & (valids > 0.5)
+            if in_layer.any():
+                if attn_prob.shape[-2:] != roi_mask.shape[-2:]:
+                    b_sz, z_sz, h_r, w_r = roi_mask.shape
+                    roi_mask = F.interpolate(
+                        roi_mask.float().reshape(b_sz * z_sz, 1, h_r, w_r),
+                        size=attn_prob.shape[-2:],
+                        mode="area",
+                    ).reshape(b_sz, z_sz, attn_prob.shape[-2], attn_prob.shape[-1])
+                pred_bin = attn_prob[in_layer] > 0.5
+                gt_bin = roi_mask[in_layer] > 0.5
+                inter = (pred_bin & gt_bin).sum((1, 2)).float()
+                union = (pred_bin | gt_bin).sum((1, 2)).float().clamp(min=1.0)
+                self._roi_ious.extend((inter / union).cpu().tolist())
+            if head is not None:
+                head._last_attn_prob = None
+
     def get_stats(self) -> dict[str, float]:
         """Compute summary metrics for the completed validation pass."""
         ae = np.abs(self._errs) if self._errs else np.zeros(1)
@@ -168,12 +197,14 @@ class SignalSeqValidator(BaseValidator):
         within1 = float((ae <= 1.0).mean()) if self._errs else 0.0
         all_ok = self._vol_ok / max(self._n_vol, 1)
         score = 2.0 * self._n_tp1 / max(self._n_gt + self._n_pred, 1)
+        roi_iou = float(np.mean(self._roi_ious)) if self._roi_ious else 0.0
         self.metrics.results = {
             "metrics/precision": precision,
             "metrics/recall": recall,
             "metrics/within1": within1,
             "metrics/all_layers_ok": all_ok,
             "metrics/score": score,
+            "metrics/roi_iou": roi_iou,
         }
         return self.metrics.results_dict
 
@@ -186,7 +217,7 @@ class SignalSeqValidator(BaseValidator):
         """Log formatted validation metrics."""
         r = self.metrics.results
         LOGGER.info(
-            ("%22s" + "%11.3g" * 5)
+            ("%22s" + "%11.3g" * 6)
             % (
                 "all",
                 r["metrics/precision"],
@@ -194,6 +225,7 @@ class SignalSeqValidator(BaseValidator):
                 r["metrics/within1"],
                 r["metrics/all_layers_ok"],
                 r["metrics/score"],
+                r["metrics/roi_iou"],
             )
         )
 
