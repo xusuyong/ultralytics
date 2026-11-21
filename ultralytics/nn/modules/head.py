@@ -2112,8 +2112,8 @@ class SignalSeqHead(nn.Module):
         feats = x if isinstance(x, (list, tuple)) else [x]
         attn_logit = self.attn_head(feats[0])  # (B*Z, 1, H0, W0)
         attn = torch.sigmoid(attn_logit)
-        # Floor pooling weight at 0.05 so background frames (attn ~ 0) degrade smoothly to uniform average
-        pool_attn = 0.05 + 0.95 * attn
+        # Floor pooling weight at 0.01 so background frames (attn ~ 0) degrade smoothly without diluting small ROIs
+        pool_attn = 0.01 + 0.99 * attn
 
         outs = []
         for f_map in feats:
