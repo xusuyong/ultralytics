@@ -197,7 +197,7 @@ class SignalSeqValidator(BaseValidator):
         within1 = float((ae <= 1.0).mean()) if self._errs else 0.0
         all_ok = self._vol_ok / max(self._n_vol, 1)
         score = 2.0 * self._n_tp1 / max(self._n_gt + self._n_pred, 1)
-        roi_iou = float(np.mean(self._roi_ious)) if self._roi_ious else 0.0
+        roi_iou = float(np.mean(self._roi_ious)) if self._roi_ious else float("nan")
         self.metrics.results = {
             "metrics/precision": precision,
             "metrics/recall": recall,
@@ -216,8 +216,10 @@ class SignalSeqValidator(BaseValidator):
     def print_results(self) -> None:
         """Log formatted validation metrics."""
         r = self.metrics.results
+        roi_iou = r["metrics/roi_iou"]
+        roi_str = "N/A" if np.isnan(roi_iou) else f"{roi_iou:.3g}"
         LOGGER.info(
-            ("%22s" + "%11.3g" * 6)
+            ("%22s" + "%11.3g" * 5 + "%11s")
             % (
                 "all",
                 r["metrics/precision"],
@@ -225,7 +227,7 @@ class SignalSeqValidator(BaseValidator):
                 r["metrics/within1"],
                 r["metrics/all_layers_ok"],
                 r["metrics/score"],
-                r["metrics/roi_iou"],
+                roi_str,
             )
         )
 
