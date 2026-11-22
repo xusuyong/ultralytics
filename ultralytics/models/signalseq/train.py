@@ -27,10 +27,18 @@ def _worker_init_fn(worker_id: int) -> None:
 
 
 class _SeqDataLoader(DataLoader):
-    """DataLoader wrapper providing a no-op `.reset()` for BaseTrainer._do_train compatibility."""
+    """DataLoader wrapper providing `.reset()` and `.close()` for BaseTrainer._do_train compatibility."""
 
     def reset(self) -> None:
         """No-op reset hook."""
+
+    def close(self) -> None:
+        """Shut down persistent dataloader workers cleanly so none hang at interpreter exit."""
+        it = getattr(self, "_iterator", None)
+        if it is not None:
+            if hasattr(it, "_shutdown_workers"):
+                it._shutdown_workers()
+            self._iterator = None
 
 
 class SignalSeqTrainer(BaseTrainer):

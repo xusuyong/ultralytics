@@ -2116,8 +2116,15 @@ class SignalSeqHead(nn.Module):
         pool_attn = 0.01 + 0.99 * attn
 
         outs = []
+        ah, aw = int(pool_attn.shape[2]), int(pool_attn.shape[3])
         for f_map in feats:
-            a = pool_attn if f_map.shape[-2:] == pool_attn.shape[-2:] else F.adaptive_avg_pool2d(pool_attn, f_map.shape[-2:])
+            fh, fw = int(f_map.shape[2]), int(f_map.shape[3])
+            if fh == ah and fw == aw:
+                a = pool_attn
+            elif ah % fh == 0 and aw % fw == 0:
+                a = F.avg_pool2d(pool_attn, kernel_size=(ah // fh, aw // fw), stride=(ah // fh, aw // fw))
+            else:
+                a = F.adaptive_avg_pool2d(pool_attn, (fh, fw))
             f_attn = (f_map * a).sum((2, 3)) / a.sum((2, 3)).clamp(min=1e-4)
             outs.append(f_attn)
             outs.append(f_map.mean((2, 3)))
