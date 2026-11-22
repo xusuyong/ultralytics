@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import cv2
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -17,6 +18,12 @@ from ultralytics.utils.torch_utils import strip_optimizer, unwrap_model
 
 from .dataset import DEFAULT_IMGSZ, SignalSeqDataset, seq_collate_fn
 from .val import SignalSeqValidator, resolve_signalseq_data
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    """Prevent OpenCV / PyTorch thread oversubscription inside DataLoader worker processes."""
+    cv2.setNumThreads(0)
+    torch.set_num_threads(1)
 
 
 class _SeqDataLoader(DataLoader):
@@ -141,24 +148,34 @@ class SignalSeqTrainer(BaseTrainer):
         """Build train or val DataLoader for variable-depth 3D volumes."""
         ds = self.build_dataset(dataset_path, mode=mode, batch=batch_size)
         is_train = mode == "train"
+        workers = self.args.workers if is_train else min(self.args.workers, 2)
         return _SeqDataLoader(
             ds,
             batch_size=batch_size if is_train else 1,
             shuffle=is_train,
-            num_workers=self.args.workers if is_train else min(self.args.workers, 2),
+            num_workers=workers,
             collate_fn=seq_collate_fn,
             drop_last=is_train and len(ds) >= batch_size,
             pin_memory=self.device.type == "cuda",
+            persistent_workers=workers > 0,
+            worker_init_fn=_worker_init_fn if workers > 0 else None,
         )
 
     def preprocess_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Move training batch tensors to device."""
+        """Move training batch tensors to device and apply per-volume intensity jitter + Gaussian noise on GPU."""
         nb = self.device.type not in {"cpu", "mps"}
         out = dict(batch)
-        out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
+        img = batch["img"].to(self.device, non_blocking=nb).float()
         for k in ("valid", "mask", "heat", "roi_mask", "roi_valid"):
             if k in batch:
                 out[k] = batch[k].to(self.device, non_blocking=nb).float()
+        bsz = img.shape[0]
+        scale = torch.empty((bsz, 1, 1, 1), device=img.device, dtype=img.dtype).uniform_(0.85, 1.15)
+        bias = torch.empty((bsz, 1, 1, 1), device=img.device, dtype=img.dtype).uniform_(-0.05, 0.05)
+        img = (img * scale + bias + torch.randn_like(img) * 0.02).clamp_(0.0, 1.0)
+        if "valid" in out:
+            img = img * out["valid"].unsqueeze(-1).unsqueeze(-1)
+        out["img"] = img
         return out
 
     def progress_string(self) -> str:

@@ -20,6 +20,7 @@ Empty or missing `.txt` files represent negative samples (0 signal layers).
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -53,16 +54,27 @@ def load_raw_volume(path: str | Path) -> np.ndarray:
     return vol.reshape(d, h, w)
 
 
-def normalize_volume(vol: np.ndarray) -> np.ndarray:
-    """Normalize a 3D uint8 volume to [0, 1] using 1%/99% histogram percentiles."""
+def compute_volume_percentiles(vol: np.ndarray) -> tuple[int, int]:
+    """Compute 1%/99% histogram percentile bounds `(lo, hi)` for a uint8 volume."""
     hist = np.bincount(vol.ravel(), minlength=256).astype(np.float64)
     cdf = np.cumsum(hist) / max(hist.sum(), 1.0)
     lo = int(np.searchsorted(cdf, 0.01))
     hi = int(np.searchsorted(cdf, 0.99))
     if hi - lo < 8:
         hi = min(255, lo + 8)
-    x = (vol.astype(np.float32) - lo) / float(max(1, hi - lo))
-    return np.clip(x, 0.0, 1.0)
+    return lo, hi
+
+
+def _build_norm_lut(lo: int, hi: int) -> np.ndarray:
+    """Build a 256-entry float32 lookup table mapping uint8 [lo, hi] -> [0, 1]."""
+    return np.clip((np.arange(256, dtype=np.float32) - lo) / float(max(1, hi - lo)), 0.0, 1.0)
+
+
+def normalize_volume(vol: np.ndarray, lo: int | None = None, hi: int | None = None) -> np.ndarray:
+    """Normalize a 3D uint8 volume to [0, 1] using 1%/99% histogram percentiles via a 256-entry LUT."""
+    if lo is None or hi is None:
+        lo, hi = compute_volume_percentiles(vol)
+    return _build_norm_lut(lo, hi)[vol]
 
 
 def resize_stack(x: np.ndarray, size: int = DEFAULT_IMGSZ) -> np.ndarray:
@@ -70,15 +82,23 @@ def resize_stack(x: np.ndarray, size: int = DEFAULT_IMGSZ) -> np.ndarray:
     d, h, w = x.shape
     if h == size and w == size:
         return x
-    out = np.empty((d, size, size), np.float32)
+    out = np.empty((d, size, size), x.dtype)
     for z in range(d):
         out[z] = cv2.resize(x[z], (size, size), interpolation=cv2.INTER_LINEAR)
     return out
 
 
-def prepare_stack(vol: np.ndarray, size: int = DEFAULT_IMGSZ) -> np.ndarray:
-    """Normalize and resize a uint8 volume `(D, H, W)` -> contiguous float32 `(D, size, size)`."""
-    return np.ascontiguousarray(resize_stack(normalize_volume(vol), size=size))
+def prepare_stack(
+    vol: np.ndarray,
+    size: int = DEFAULT_IMGSZ,
+    lo: int | None = None,
+    hi: int | None = None,
+) -> np.ndarray:
+    """Resize uint8 volume `(D, H, W)` to `(D, size, size)` and normalize via 256-entry LUT -> float32."""
+    if lo is None or hi is None:
+        lo, hi = compute_volume_percentiles(vol)
+    vol_small = resize_stack(vol, size=size)
+    return np.ascontiguousarray(_build_norm_lut(lo, hi)[vol_small], dtype=np.float32)
 
 
 def raw2label_path(raw_path: str | Path) -> Path:
@@ -227,14 +247,46 @@ class SignalSeqDataset(Dataset):
         self.max_len = int(max_len)
         self.zflip_p = float(zflip_p)
         self.imgsz = int(imgsz)
+        self._load_or_build_stats()
+
+    def _load_or_build_stats(self) -> None:
+        """Load cached 1%/99% percentile `(lo, hi)` stats per volume, computing and saving any missing entries."""
+        cache_path = self.img_path / ".signalseq_stats.json"
+        cache: dict[str, dict] = {}
+        if cache_path.exists():
+            try:
+                cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            except Exception:
+                cache = {}
+        dirty = False
+        for it in self.items:
+            rp = Path(it["raw"])
+            try:
+                rel = rp.relative_to(self.img_path).as_posix()
+            except ValueError:
+                rel = rp.name
+            fsize = rp.stat().st_size
+            entry = cache.get(rel)
+            if isinstance(entry, dict) and entry.get("size") == fsize and "lo" in entry and "hi" in entry:
+                it["lo"], it["hi"] = int(entry["lo"]), int(entry["hi"])
+            else:
+                lo, hi = compute_volume_percentiles(load_raw_volume(rp))
+                it["lo"], it["hi"] = lo, hi
+                cache[rel] = {"size": fsize, "lo": lo, "hi": hi}
+                dirty = True
+        if dirty:
+            try:
+                cache_path.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
+            except OSError:
+                pass
 
     def __len__(self) -> int:
         """Return total number of volumes."""
         return len(self.items)
 
     @staticmethod
-    def _augment_xy(x: np.ndarray, rois: list[LayerRoi] | None = None):
-        """Apply consistent XY geometric and intensity augmentations across all Z slices (and optional ROI boxes)."""
+    def _augment_xy(x: np.ndarray, rois: list[LayerRoi] | None = None, intensity_aug: bool = False):
+        """Apply consistent XY geometric augmentations across all Z slices (intensity/noise runs on GPU in trainer)."""
         k = random.randint(0, 3)
         x = np.rot90(x, k, axes=(1, 2))
         hflip = random.random() < 0.5
@@ -250,9 +302,10 @@ class SignalSeqDataset(Dataset):
             x_dst = slice(max(0, dx), min(w, w + dx))
             shifted[:, y_dst, x_dst] = x[:, y_src, x_src]
             x = shifted
-        scale, bias = random.uniform(0.85, 1.15), random.uniform(-0.05, 0.05)
-        x = np.clip(x * scale + bias, 0.0, 1.0)
-        x = np.clip(x + np.random.normal(0.0, 0.02, x.shape).astype(np.float32), 0.0, 1.0)
+        if intensity_aug:
+            scale, bias = random.uniform(0.85, 1.15), random.uniform(-0.05, 0.05)
+            x = np.clip(x * scale + bias, 0.0, 1.0)
+            x = np.clip(x + np.random.normal(0.0, 0.02, x.shape).astype(np.float32), 0.0, 1.0)
         x = np.ascontiguousarray(x, dtype=np.float32)
         if rois is None:
             return x
@@ -298,7 +351,7 @@ class SignalSeqDataset(Dataset):
         d = vol.shape[0]
         layers = list(it["layers"])
         rois = list(it.get("rois", [None] * len(layers)))
-        x = prepare_stack(vol, size=self.imgsz)
+        x = prepare_stack(vol, size=self.imgsz, lo=it.get("lo"), hi=it.get("hi"))
         if self.train:
             x, rois = self._augment_xy(x, rois)
             if random.random() < self.zflip_p:
