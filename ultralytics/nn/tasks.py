@@ -74,6 +74,7 @@ from ultralytics.nn.modules import (
     Segment26,
     SemanticSegment,
     SignalSeqHead,
+    SignalSeqPhysHead,
     TorchVision,
     WorldDetect,
     YOLOEDetect,
@@ -1154,17 +1155,22 @@ class SignalSeqModel(BaseModel):
         return self
 
     def forward(self, x, *args, **kwargs):
-        """Forward pass for training (dict batch) or inference (tensor volume)."""
+        """Forward pass for training (dict batch) or inference/export (tensor volume [+ phys, res_um])."""
         if isinstance(x, dict):
             return self.loss(x, *args, **kwargs)
+        # Support positional (vol, phys, res_um) for ONNX/TRT multi-input export
+        if args and isinstance(args[0], torch.Tensor):
+            phys = args[0]
+            res_um = args[1] if len(args) > 1 and isinstance(args[1], torch.Tensor) else kwargs.pop("res_um", None)
+            return self.predict(x, phys=phys, res_um=res_um, **kwargs)
         return self.predict(x, *args, **kwargs)
 
-    def predict(self, x, profile=False, augment=False, embed=None, valid=None):
+    def predict(self, x, profile=False, augment=False, embed=None, valid=None, phys=None, res_um=None):
         """Run 2.5D sequence forward pass on volume tensor x of shape (B, Z, H, W) or (B, Z, C, H, W)."""
-        return self._predict_once(x, profile=profile, embed=embed, valid=valid)
+        return self._predict_once(x, profile=profile, embed=embed, valid=valid, phys=phys, res_um=res_um)
 
-    def _predict_once(self, x, profile=False, embed=None, valid=None):
-        """Flatten (B, Z, H, W) into (B*Z, C, H, W) for the 2D backbone, then restore (B, Z) in SignalSeqHead."""
+    def _predict_once(self, x, profile=False, embed=None, valid=None, phys=None, res_um=None):
+        """Flatten (B, Z, H, W) into (B*Z, C, H, W) for the 2D backbone, then restore (B, Z) in the sequence head."""
         if x.ndim == 5:
             b, z, c, h, w = x.shape
         elif x.ndim == 4:
@@ -1180,10 +1186,22 @@ class SignalSeqModel(BaseModel):
             x = x.expand(-1, in_ch, -1, -1)
 
         head = self.model[-1]
-        if isinstance(head, SignalSeqHead):
+        is_seq_head = isinstance(head, (SignalSeqHead, SignalSeqPhysHead))
+        if is_seq_head:
             head._seq_shape = (b, z)
             head._valid = valid
             head._last_attn = None
+            if isinstance(head, SignalSeqPhysHead):
+                if phys is None:
+                    phys = getattr(head, "_next_phys", None)
+                if res_um is None:
+                    res_um = getattr(head, "_next_res_um", None)
+                head._phys = phys
+                head._res_um = res_um
+                head._next_phys = None
+                head._next_res_um = None
+                head._last_aux_s = None
+                head._last_aux_p = None
 
         try:
             y, dt, embeddings = [], [], []
@@ -1202,29 +1220,49 @@ class SignalSeqModel(BaseModel):
                         return torch.unbind(torch.cat(embeddings, 1), dim=0)
             return x
         finally:
-            if isinstance(head, SignalSeqHead):
+            if is_seq_head:
                 head._seq_shape = None
                 head._valid = None
+                if isinstance(head, SignalSeqPhysHead):
+                    head._phys = None
+                    head._res_um = None
 
     def init_criterion(self):
-        """Initialize the SignalSeq loss function."""
+        """Initialize the SignalSeq or SignalSeqPhys loss function."""
+        if isinstance(self.model[-1], SignalSeqPhysHead):
+            from ultralytics.models.signalseq.loss import SignalSeqPhysLoss
+
+            return SignalSeqPhysLoss()
         from ultralytics.models.signalseq.loss import SignalSeqLoss
 
         return SignalSeqLoss()
 
     def loss(self, batch: dict, preds=None):
-        """Compute mask BCE + Dice + center heatmap BCE + box-supervised spatial attention ROI loss."""
+        """Compute sequence localization loss (supports both v1 SignalSeqHead and SignalSeqPhysHead)."""
         if getattr(self, "criterion", None) is None:
             self.criterion = self.init_criterion()
         if preds is None:
-            preds = self.predict(batch["img"], valid=batch.get("valid"))
+            preds = self.predict(
+                batch["img"],
+                valid=batch.get("valid"),
+                phys=batch.get("phys"),
+                res_um=batch.get("res_um"),
+            )
         head = self.model[-1]
         attn_logits = getattr(head, "_last_attn", None)
+        aux_s = getattr(head, "_last_aux_s", None)
+        aux_p = getattr(head, "_last_aux_p", None)
         try:
+            if isinstance(head, SignalSeqPhysHead):
+                return self.criterion(preds, batch, attn_logits=attn_logits, aux_s=aux_s, aux_p=aux_p)
             return self.criterion(preds, batch, attn_logits=attn_logits)
         finally:
             if hasattr(head, "_last_attn"):
                 head._last_attn = None
+            if hasattr(head, "_last_aux_s"):
+                head._last_aux_s = None
+            if hasattr(head, "_last_aux_p"):
+                head._last_aux_p = None
 
 
 
@@ -2328,7 +2366,7 @@ def parse_model(d, ch, verbose=True):
             args = [*args[:1], [ch[x] for x in f]]  # c_mid, ch tuple; drops the legacy mode arg old checkpoints store
         elif m is SemanticSegment:
             args.append([ch[x] for x in f])  # nc, ch tuple
-        elif m is SignalSeqHead:
+        elif m in {SignalSeqHead, SignalSeqPhysHead}:
             args.append([ch[x] for x in f] if isinstance(f, list) else [ch[f]])
         elif m is v10Detect:
             args.append([ch[x] for x in f])

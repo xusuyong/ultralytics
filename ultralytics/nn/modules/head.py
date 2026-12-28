@@ -2157,3 +2157,201 @@ class SignalSeqHead(nn.Module):
             hid = hid + self.ctx_fc(ctx).unsqueeze(-1)
         return self.out(hid)
 
+
+class SignalSeqPhysHead(nn.Module):
+    """Physics-Informed Dual-Stream SignalSeq Head (SignalSeqPhysNet).
+
+    Fuses:
+      - Stream-S: Multi-scale 2D slice features pooled via learned spatial attention -> (B, feat, Z)
+      - Stream-P: Full-resolution radial physical profile maps [G, S, sigma_theta] -> (B, c_phys, Z)
+      - FiLM conditioning on slice spacing `res_um` (B, 1)
+
+    Includes training-only modality dropout and single-stream auxiliary heads (zero export overhead),
+    and outputs 4-channel logits `(B, 4, Z)`:
+      - ch0: mask logit
+      - ch1: center heatmap logit
+      - ch2: sub-slice center offset raw (decoded via `1.5 * tanh(ch2)`)
+      - ch3: layer half-width raw (decoded via `softplus(ch3)`)
+    """
+
+    export = False
+    format = None
+
+    def __init__(
+        self,
+        nc: int = 4,
+        feat: int = 128,
+        ch_tcn: int = 128,
+        c_phys: int = 72,
+        c_phys_emb: int = 64,
+        ch: list[int] | tuple[int, ...] = (),
+        dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128),
+        p_drop_phys: float = 0.20,
+        p_drop_sem: float = 0.10,
+    ):
+        """Initialize SignalSeqPhysHead."""
+        super().__init__()
+        if isinstance(ch, int):
+            ch = (ch,)
+        self.nc = nc
+        self.nl = len(ch)
+        self.feat = feat
+        self.ch_tcn = ch_tcn
+        self.c_phys = c_phys
+        self.c_phys_emb = c_phys_emb
+        self.p_drop_phys = float(p_drop_phys)
+        self.p_drop_sem = float(p_drop_sem)
+        self.stride = torch.tensor([32.0])
+
+        # Runtime transient attributes set by SignalSeqModel._predict_once
+        self._seq_shape: tuple[int, int] | None = None
+        self._valid: torch.Tensor | None = None
+        self._phys: torch.Tensor | None = None
+        self._res_um: torch.Tensor | None = None
+        self._last_attn: torch.Tensor | None = None
+        self._last_attn_prob: torch.Tensor | None = None
+        self._last_aux_s: torch.Tensor | None = None
+        self._last_aux_p: torch.Tensor | None = None
+
+        # Stream-S: spatial attention pooling over multi-scale 2D feature maps
+        c_hi = ch[0]
+        c_mid = min(32, max(8, c_hi // 2))
+        g_mid = 8 if c_mid % 8 == 0 else 1
+        self.attn_head = nn.Sequential(
+            nn.Conv2d(c_hi, c_mid, 3, padding=1, bias=False),
+            nn.GroupNorm(g_mid, c_mid),
+            nn.ReLU(True),
+            nn.Conv2d(c_mid, 1, 1),
+        )
+        dim = 3 * sum(ch)
+        self.fc = nn.Linear(dim, feat)
+
+        # Stream-P: 2-layer 1D Conv stem over (B, c_phys, Z) radial profile map
+        self.phys_stem = nn.Sequential(
+            nn.Conv1d(c_phys, c_phys_emb, 3, padding=1),
+            ChanNorm1d(c_phys_emb),
+            nn.ReLU(True),
+            nn.Conv1d(c_phys_emb, c_phys_emb, 3, padding=1),
+            ChanNorm1d(c_phys_emb),
+            nn.ReLU(True),
+        )
+
+        # Fusion + Resolution FiLM conditioning (zero-init output layer => identity at epoch 0)
+        self.inp = nn.Conv1d(feat + c_phys_emb, ch_tcn, 1)
+        with torch.no_grad():
+            # Start with smaller weight on physics branch so pretrained 2D semantics stabilize first
+            self.inp.weight[:, feat:, :].mul_(0.25)
+
+        self.film_mlp = nn.Sequential(
+            nn.Linear(1, 32),
+            nn.ReLU(True),
+            nn.Linear(32, 2 * ch_tcn),
+        )
+        nn.init.zeros_(self.film_mlp[-1].weight)
+        nn.init.zeros_(self.film_mlp[-1].bias)
+
+        self.blocks = nn.ModuleList([ResTCNBlock(ch_tcn, int(d)) for d in dilations])
+        self.ctx_fc = nn.Linear(ch_tcn, ch_tcn)
+        self.out = nn.Conv1d(ch_tcn, nc, 1)
+
+        # Single-stream auxiliary heads (training-only regularizers; bypassed when self.export=True)
+        self.aux_s_head = nn.Sequential(
+            nn.Conv1d(feat, 64, 3, padding=1),
+            ChanNorm1d(64),
+            nn.ReLU(True),
+            nn.Conv1d(64, 2, 1),
+        )
+        self.aux_p_head = nn.Sequential(
+            nn.Conv1d(c_phys_emb, 64, 3, padding=1),
+            ChanNorm1d(64),
+            nn.ReLU(True),
+            nn.Conv1d(64, 2, 1),
+        )
+
+    def forward(self, x: list[torch.Tensor] | torch.Tensor) -> torch.Tensor:
+        """Fuse 2D semantic features and radial physical profiles along Z -> (B, 4, Z)."""
+        feats = x if isinstance(x, (list, tuple)) else [x]
+        attn_logit = self.attn_head(feats[0])  # (B*Z, 1, H0, W0)
+        attn = torch.sigmoid(attn_logit)
+        pool_attn = 0.01 + 0.99 * attn
+
+        outs = []
+        ah, aw = int(pool_attn.shape[2]), int(pool_attn.shape[3])
+        for f_map in feats:
+            fh, fw = int(f_map.shape[2]), int(f_map.shape[3])
+            if fh == ah and fw == aw:
+                a = pool_attn
+            elif ah % fh == 0 and aw % fw == 0:
+                a = F.avg_pool2d(pool_attn, kernel_size=(ah // fh, aw // fw), stride=(ah // fh, aw // fw))
+            else:
+                a = F.adaptive_avg_pool2d(pool_attn, (fh, fw))
+            f_attn = (f_map * a).sum((2, 3)) / a.sum((2, 3)).clamp(min=1e-4)
+            outs.append(f_attn)
+            outs.append(f_map.mean((2, 3)))
+            outs.append(f_map.amax((2, 3)))
+        f_sem = F.relu(self.fc(torch.cat(outs, 1)))  # (B*Z, feat)
+
+        if self._seq_shape is not None:
+            b, z = self._seq_shape
+        else:
+            b, z = f_sem.shape[0], 1
+
+        if not self.export:
+            h0, w0 = attn_logit.shape[2], attn_logit.shape[3]
+            self._last_attn = attn_logit.squeeze(1).reshape(b, z, h0, w0)
+            self._last_attn_prob = attn.detach().squeeze(1).reshape(b, z, h0, w0)
+
+        s_seq = f_sem.reshape(b, z, -1).transpose(1, 2)  # (B, feat, Z)
+
+        phys = self._phys
+        if phys is None:
+            phys = s_seq.new_zeros((b, self.c_phys, z))
+        else:
+            phys = phys.to(device=s_seq.device, dtype=s_seq.dtype)
+        p_seq = self.phys_stem(phys)  # (B, c_phys_emb, Z)
+
+        if not self.export and self.training:
+            self._last_aux_s = self.aux_s_head(s_seq)
+            self._last_aux_p = self.aux_p_head(p_seq)
+            # Modality dropout (never drop both modalities for the same sample)
+            if self.p_drop_phys > 0.0 or self.p_drop_sem > 0.0:
+                r_draw = torch.rand((b, 1, 1), device=s_seq.device, dtype=s_seq.dtype)
+                keep_p = (r_draw >= self.p_drop_phys).to(s_seq.dtype)
+                keep_s = ((r_draw < self.p_drop_phys) | (r_draw >= self.p_drop_phys + self.p_drop_sem)).to(s_seq.dtype)
+                p_seq = p_seq * keep_p
+                s_seq = s_seq * keep_s
+        else:
+            self._last_aux_s = None
+            self._last_aux_p = None
+
+        fused = torch.cat([s_seq, p_seq], dim=1)  # (B, feat + c_phys_emb, Z)
+
+        # Resolution FiLM (log(res_um / 6.0))
+        res_um = self._res_um
+        if res_um is None:
+            res_log = s_seq.new_zeros((b, 1))
+        else:
+            res_log = torch.log(res_um.to(device=s_seq.device, dtype=s_seq.dtype).clamp(min=0.5) / 6.0)
+            if res_log.ndim == 1:
+                res_log = res_log.unsqueeze(-1)
+        film = self.film_mlp(res_log)  # (B, 2 * ch_tcn)
+        gamma, beta = film.chunk(2, dim=1)
+        gamma = gamma.unsqueeze(-1)  # (B, ch_tcn, 1)
+        beta = beta.unsqueeze(-1)
+
+        valid = self._valid
+        if valid is not None:
+            v = valid.unsqueeze(1)  # (B, 1, Z)
+            hid = (self.inp(fused) * (1.0 + gamma) + beta) * v
+            for blk in self.blocks:
+                hid = blk(hid) * v
+            ctx = (hid * v).sum(2) / v.sum(2).clamp(min=1.0)
+            hid = (hid + self.ctx_fc(ctx).unsqueeze(-1)) * v
+        else:
+            hid = self.inp(fused) * (1.0 + gamma) + beta
+            for blk in self.blocks:
+                hid = blk(hid)
+            ctx = hid.mean(2)
+            hid = hid + self.ctx_fc(ctx).unsqueeze(-1)
+        return self.out(hid)
+

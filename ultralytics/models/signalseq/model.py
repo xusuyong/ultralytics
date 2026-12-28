@@ -20,13 +20,27 @@ from .train import SignalSeqTrainer
 from .val import SignalSeqValidator
 
 
-def _build_seq_yaml_from_2d_model(det_model: BaseModel, taps: tuple[int, ...] = (4, 6, 9)) -> dict[str, Any]:
-    """Construct a SignalSeq YAML dict from an existing 2D YOLO model's backbone configuration."""
+def _build_seq_yaml_from_2d_model(
+    det_model: BaseModel, taps: tuple[int, ...] = (4, 6, 9), phys: bool = False, c_phys: int = 72
+) -> dict[str, Any]:
+    """Construct a SignalSeq or SignalSeqPhysNet YAML dict from an existing 2D YOLO model's backbone configuration."""
     src_yaml = dict(getattr(det_model, "yaml", {}) or {})
     backbone = src_yaml.get("backbone")
     if not backbone:
         return {}
     max_tap = max(taps)
+    if phys:
+        return {
+            "nc": 4,
+            "channels": 1,
+            "scales": src_yaml.get("scales"),
+            "scale": src_yaml.get("scale"),
+            "depth_multiple": src_yaml.get("depth_multiple", 1.0),
+            "width_multiple": src_yaml.get("width_multiple", 1.0),
+            "activation": src_yaml.get("activation"),
+            "backbone": backbone[: max_tap + 1],
+            "head": [[list(taps), 1, "SignalSeqPhysHead", [4, 128, 128, int(c_phys), 64]]],
+        }
     return {
         "nc": 2,
         "channels": 1,
@@ -62,8 +76,10 @@ class SignalSeq(Model):
         self,
         model: str | Path | Model = "yolov8s-signalseq.yaml",
         verbose: bool = False,
+        phys: bool = False,
     ) -> None:
-        """Initialize SignalSeq model from a YAML config, 2D YOLO `.pt`, trained SignalSeq `.pt`, or `.onnx`."""
+        """Initialize SignalSeq (or SignalSeqPhysNet when phys=True or *-signalseq-phys.yaml)."""
+        self._phys_flag = bool(phys) or ("signalseq-phys" in str(model).lower())
         super().__init__(model=model, task="detect", verbose=verbose)
 
     def _new(self, cfg: str, task: str | None = None, model=None, verbose: bool = False) -> None:
@@ -98,11 +114,12 @@ class SignalSeq(Model):
                 return
 
             # Loaded a 2D YOLO detection/segmentation checkpoint -> adapt its backbone to SignalSeqModel
-            seq_yaml = _build_seq_yaml_from_2d_model(loaded)
+            use_phys = getattr(self, "_phys_flag", False)
+            seq_yaml = _build_seq_yaml_from_2d_model(loaded, phys=use_phys)
             if not seq_yaml:
                 scale = getattr(loaded, "yaml", {}).get("scale") or "s"
-                seq_yaml = f"yolov8{scale}-signalseq.yaml"
-            seq_model = SignalSeqModel(seq_yaml, ch=1, nc=2, verbose=False)
+                seq_yaml = f"yolov8{scale}-signalseq-phys.yaml" if use_phys else f"yolov8{scale}-signalseq.yaml"
+            seq_model = SignalSeqModel(seq_yaml, ch=1, nc=(4 if use_phys else 2), verbose=False)
             seq_model.load(loaded, verbose=True)
             seq_model.args = {**DEFAULT_CFG_DICT, "model": w_str, "task": "detect", "imgsz": DEFAULT_IMGSZ}
             seq_model.task = "detect"
@@ -216,21 +233,40 @@ class SignalSeq(Model):
         os.makedirs(onnx_path.parent, exist_ok=True)
 
         export_model = self.model.cpu().float().eval()
-        dummy = torch.rand(1, int(z), int(imgsz), int(imgsz))
-        dyn_axes = {"volume": {1: "Z"}, "logits": {2: "Z"}} if dynamic else None
+        head = export_model.model[-1]
+        from ultralytics.nn.modules import SignalSeqPhysHead
 
-        torch.onnx.export(
-            export_model,
-            dummy,
-            str(onnx_path),
-            input_names=["volume"],
-            output_names=["logits"],
-            dynamic_axes=dyn_axes,
-            opset_version=int(opset),
-            dynamo=False,
-        )
+        is_phys = isinstance(head, SignalSeqPhysHead)
+        head.export = True
+        try:
+            if is_phys:
+                c_phys = int(head.c_phys)
+                dummy = (
+                    torch.rand(1, int(z), int(imgsz), int(imgsz)),
+                    torch.rand(1, c_phys, int(z)),
+                    torch.tensor([[6.0]], dtype=torch.float32),
+                )
+                in_names = ["volume", "phys", "res_um"]
+                dyn_axes = {"volume": {1: "Z"}, "phys": {2: "Z"}, "logits": {2: "Z"}} if dynamic else None
+            else:
+                dummy = torch.rand(1, int(z), int(imgsz), int(imgsz))
+                in_names = ["volume"]
+                dyn_axes = {"volume": {1: "Z"}, "logits": {2: "Z"}} if dynamic else None
 
-        # Embed metadata (head="SignalSeqHead", imgsz) so YOLO("xxx.onnx") auto-routes to SignalSeq
+            torch.onnx.export(
+                export_model,
+                dummy,
+                str(onnx_path),
+                input_names=in_names,
+                output_names=["logits"],
+                dynamic_axes=dyn_axes,
+                opset_version=int(opset),
+                dynamo=False,
+            )
+        finally:
+            head.export = False
+
+        # Embed metadata so inference adapters auto-detect head type & phys channel count
         try:
             import onnx
 
@@ -239,17 +275,22 @@ class SignalSeq(Model):
                 import onnxslim
 
                 m_onnx = onnxslim.slim(m_onnx)
-            for k, v in {
-                "head": "SignalSeqHead",
+            meta_dict = {
+                "head": "SignalSeqPhysHead" if is_phys else "SignalSeqHead",
                 "task": "detect",
                 "imgsz": str([int(imgsz), int(imgsz)]),
                 "names": str(getattr(export_model, "names", {0: "mask", 1: "center"})),
-            }.items():
+            }
+            if is_phys:
+                meta_dict["c_phys"] = str(int(head.c_phys))
+                meta_dict["r_bins"] = str(int(head.c_phys // 3))
+            for k, v in meta_dict.items():
                 meta = m_onnx.metadata_props.add()
                 meta.key, meta.value = k, v
             onnx.save(m_onnx, str(onnx_path))
         except Exception as e:
             LOGGER.warning(f"SignalSeq ONNX metadata/simplify skipped: {e}")
 
-        LOGGER.info(f"SignalSeq ONNX export success (imgsz={imgsz}, dynamic_Z={dynamic}) -> {onnx_path}")
+        tag = f"SignalSeqPhysNet (c_phys={head.c_phys})" if is_phys else "SignalSeq"
+        LOGGER.info(f"{tag} ONNX export success (imgsz={imgsz}, dynamic_Z={dynamic}) -> {onnx_path}")
         return str(onnx_path)

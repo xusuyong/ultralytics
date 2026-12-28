@@ -15,8 +15,8 @@ from ultralytics.engine.validator import BaseValidator
 from ultralytics.utils import LOGGER, YAML
 from ultralytics.utils.checks import check_yaml
 
-from .dataset import SignalSeqDataset, seq_collate_fn
-from .postproc import decode_layers, match_layers
+from .dataset import SignalSeqDataset, SignalSeqPhysDataset, seq_collate_fn, seq_phys_collate_fn
+from .postproc import decode_layers, decode_phys_layers, match_layers
 
 
 class SignalSeqMetrics:
@@ -283,3 +283,188 @@ class SignalSeqValidator(BaseValidator):
 
     def plot_predictions(self, batch, preds, ni) -> None:
         """No-op for 2D image grid plotting."""
+
+
+class SignalSeqPhysValidator(SignalSeqValidator):
+    """Validator for SignalSeqPhysNet (dual-stream 4-channel output, tracking both Phys and Human metrics)."""
+
+    def __init__(
+        self,
+        dataloader=None,
+        save_dir=None,
+        args=None,
+        _callbacks: dict | None = None,
+        phys_label_dir: str | Path | None = None,
+    ) -> None:
+        """Initialize SignalSeqPhysValidator."""
+        super().__init__(dataloader, save_dir, args, _callbacks)
+        self.phys_label_dir = phys_label_dir
+        self._phys_errs: list[float] = []
+        self._human_errs: list[float] = []
+        self._n_tp1_eval = 0
+
+    def get_desc(self) -> str:
+        """Return formatted header string for progress bar."""
+        return ("%22s" + "%11s" * 7) % (
+            "Class",
+            "Precision",
+            "Recall",
+            "W1_Phys",
+            "MAE_Phys",
+            "W1_Hum",
+            "Score",
+            "RoiIoU",
+        )
+
+    def init_metrics(self, model: torch.nn.Module) -> None:
+        """Reset per-epoch accumulators."""
+        super().init_metrics(model)
+        self._phys_errs = []
+        self._human_errs = []
+        self._n_tp1_eval = 0
+        self.metrics.results.update({"metrics/within1_phys": 0.0, "metrics/mae_phys": 0.0})
+
+    def preprocess(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """Move dual-stream validation tensors to device and bind phys/res_um to head for BaseValidator forward."""
+        nb = self.device.type not in {"cpu", "mps"}
+        out = dict(batch)
+        out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
+        for k in ("phys", "res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
+            if k in batch:
+                out[k] = batch[k].to(self.device, non_blocking=nb).float()
+        if self._model_ref is not None and hasattr(self._model_ref, "model"):
+            head = self._model_ref.model[-1]
+            head._next_phys = out.get("phys")
+            head._next_res_um = out.get("res_um")
+        return out
+
+    def update_metrics(self, preds: torch.Tensor, batch: dict[str, Any]) -> None:
+        """Decode 4-channel SignalSeqPhysNet predictions and accumulate both physical and human metrics."""
+        bsz = preds.shape[0]
+        metas = batch["meta"]
+        valids = batch["valid"]
+        conf = self.args.conf if self.args.conf is not None and self.args.conf > 0.01 else 0.5
+        for k in range(bsz):
+            n = int(valids[k].sum().item())
+            r_um = float(metas[k].get("res_um", 6.0))
+            lg = preds[k, :, :n].float()
+            m_prob = torch.sigmoid(lg[0]).cpu().numpy()
+            h_prob = torch.sigmoid(lg[1]).cpu().numpy()
+            off_raw = lg[2].cpu().numpy() if lg.shape[0] >= 3 else None
+            hw_raw = lg[3].cpu().numpy() if lg.shape[0] >= 4 else None
+
+            pred = decode_phys_layers(m_prob, h_prob, off_raw, hw_raw, thr_mask=conf, res_um=r_um)
+            gt_h = [0.5 * (a + b) for a, b in metas[k]["layers"]]
+            gt_p = metas[k].get("phys_centers") or [None] * len(gt_h)
+            # Target center for primary evaluation: physical truth when available, else human midpoint
+            gt_eval = [p if p is not None else h for p, h in zip(gt_p, gt_h)]
+
+            pred_cs = [p["center"] for p in pred]
+            pairs = match_layers(pred_cs, gt_eval, tol=5.0)
+            eval_errs = [pe for _, _, pe in pairs]
+            self._errs.extend(eval_errs)
+
+            tp1_eval = 0
+            for pi, gi, pe in pairs:
+                self._human_errs.append(float(pred_cs[pi] - gt_h[gi]))
+                if gt_p[gi] is not None:
+                    self._phys_errs.append(float(pred_cs[pi] - gt_p[gi]))
+                if abs(pe) <= 1.0:
+                    tp1_eval += 1
+
+            self._n_gt += len(gt_eval)
+            self._n_pred += len(pred)
+            self._n_tp1 += tp1_eval
+            self._n_tp1_eval += tp1_eval
+            self._vol_ok += int(len(pred) == len(gt_eval) and tp1_eval == len(gt_eval))
+            self._n_vol += 1
+
+        # Spatial attention IoU
+        head = self._model_ref.model[-1] if (self._model_ref is not None and hasattr(self._model_ref, "model")) else None
+        attn_prob = getattr(head, "_last_attn_prob", None)
+        if attn_prob is not None and "roi_mask" in batch and "mask" in batch:
+            roi_mask = batch["roi_mask"]
+            roi_valid = batch.get("roi_valid", valids)
+            in_layer = (batch["mask"] > 0.5) & (roi_valid > 0.5) & (valids > 0.5)
+            if in_layer.any():
+                if attn_prob.shape[-2:] != roi_mask.shape[-2:]:
+                    b_sz, z_sz, h_r, w_r = roi_mask.shape
+                    roi_mask = F.interpolate(
+                        roi_mask.float().reshape(b_sz * z_sz, 1, h_r, w_r),
+                        size=attn_prob.shape[-2:],
+                        mode="area",
+                    ).reshape(b_sz, z_sz, attn_prob.shape[-2], attn_prob.shape[-1])
+                pred_bin = attn_prob[in_layer] > 0.5
+                gt_bin = roi_mask[in_layer] > 0.5
+                inter = (pred_bin & gt_bin).sum((1, 2)).float()
+                union = (pred_bin | gt_bin).sum((1, 2)).float().clamp(min=1.0)
+                self._roi_ious.extend((inter / union).cpu().tolist())
+            if head is not None:
+                head._last_attn_prob = None
+
+    def get_stats(self) -> dict[str, float]:
+        """Compute summary metrics including both physical-truth MAE/Within1 and human-label Within1."""
+        ae_eval = np.abs(self._errs) if self._errs else np.zeros(1)
+        ae_phys = np.abs(self._phys_errs) if self._phys_errs else np.zeros(1)
+        ae_hum = np.abs(self._human_errs) if self._human_errs else np.zeros(1)
+        recall = (len(self._errs) / self._n_gt) if self._n_gt else 0.0
+        precision = (len(self._errs) / self._n_pred) if self._n_pred else 0.0
+        within1_phys = float((ae_phys <= 1.0).mean()) if self._phys_errs else 0.0
+        mae_phys = float(ae_phys.mean()) if self._phys_errs else float("nan")
+        within1_hum = float((ae_hum <= 1.0).mean()) if self._human_errs else 0.0
+        all_ok = self._vol_ok / max(self._n_vol, 1)
+        score = 2.0 * self._n_tp1 / max(self._n_gt + self._n_pred, 1)
+        roi_iou = float(np.mean(self._roi_ious)) if self._roi_ious else float("nan")
+        self.metrics.results = {
+            "metrics/precision": precision,
+            "metrics/recall": recall,
+            "metrics/within1": float((ae_eval <= 1.0).mean()) if self._errs else 0.0,
+            "metrics/within1_phys": within1_phys,
+            "metrics/mae_phys": mae_phys,
+            "metrics/within1_human": within1_hum,
+            "metrics/all_layers_ok": all_ok,
+            "metrics/score": score,
+            "metrics/roi_iou": roi_iou,
+        }
+        return self.metrics.results_dict
+
+    def print_results(self) -> None:
+        """Log formatted dual-stream validation metrics."""
+        r = self.metrics.results
+        roi_iou = r["metrics/roi_iou"]
+        mae_p = r["metrics/mae_phys"]
+        roi_str = "N/A" if np.isnan(roi_iou) else f"{roi_iou:.3g}"
+        mae_str = "N/A" if np.isnan(mae_p) else f"{mae_p:.3f}"
+        LOGGER.info(
+            ("%22s" + "%11.3g" * 3 + "%11s" + "%11.3g" * 2 + "%11s")
+            % (
+                "all",
+                r["metrics/precision"],
+                r["metrics/recall"],
+                r["metrics/within1_phys"],
+                mae_str,
+                r["metrics/within1_human"],
+                r["metrics/score"],
+                roi_str,
+            )
+        )
+
+    def build_dataset(self, img_path: str | Path) -> SignalSeqPhysDataset:
+        """Build a validation SignalSeqPhysDataset."""
+        return SignalSeqPhysDataset(
+            img_path,
+            train=False,
+            imgsz=int(self.args.imgsz),
+            phys_label_dir=self.phys_label_dir,
+        )
+
+    def get_dataloader(self, dataset_path: str | Path, batch_size: int) -> DataLoader:
+        """Create batch_size=1 dual-stream validation DataLoader."""
+        ds = self.build_dataset(dataset_path)
+        return DataLoader(
+            ds,
+            batch_size=1,
+            shuffle=False,
+            num_workers=min(getattr(self.args, "workers", 2), 2),
+            collate_fn=seq_phys_collate_fn,
+        )

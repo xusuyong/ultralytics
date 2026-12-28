@@ -431,3 +431,426 @@ def seq_collate_fn(batch: list[dict]) -> dict:
         "roi_valid": roi_valid,
         "meta": meta,
     }
+
+
+# ==================== SignalSeqPhysNet (Physics-Informed Dual-Stream) Dataset ====================
+
+RES_UM_RE = re.compile(r"-(\d+(?:\.\d+)?)um\b", re.IGNORECASE)
+
+
+def parse_resolution_um(path: str | Path, default: float = 6.0) -> float:
+    """Parse slice spacing in micrometers from volume filename (e.g. `...-6um.raw` -> 6.0)."""
+    m = RES_UM_RE.search(Path(path).name)
+    return float(m.group(1)) if m else float(default)
+
+
+def _import_bd_phys():
+    """Import C++ pybind11 module `bd_phys` (single source of truth for PhysicsProfile & EstimateViaAxis3D)."""
+    import os
+    import sys
+
+    try:
+        import bd_phys
+
+        return bd_phys
+    except ImportError:
+        candidates = [
+            os.environ.get("BD_PHYS_DIR", ""),
+            "/home/xsy/cppcode/BackDrill/backdrill-ct/build/python",
+        ]
+        for c in candidates:
+            if c and Path(c).is_dir() and c not in sys.path:
+                sys.path.insert(0, c)
+        import bd_phys
+
+        return bd_phys
+
+
+def _load_phys_sidecar(raw_path: Path, phys_dir: Path | None, split_name: str) -> dict | None:
+    """Load optional P0 `*.phys.json` sidecar for heteroscedastic physics supervision."""
+    candidates = []
+    if phys_dir is not None:
+        candidates.append(phys_dir / split_name / f"{raw_path.stem}.phys.json")
+        candidates.append(phys_dir / f"{raw_path.stem}.phys.json")
+    candidates.append(raw2label_path(raw_path).with_suffix(".phys.json"))
+    candidates.append(raw_path.with_suffix(".phys.json"))
+    for p in candidates:
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+    return None
+
+
+def _estimate_via_radius_fallback(raw_path: Path, w: int, h: int, rois: list[LayerRoi], phys_doc: dict | None) -> float:
+    """Resolve via radius prior (px) from P0 phys sidecar, xanylabeling .json baiquan, or ROI box."""
+    if phys_doc and phys_doc.get("layers"):
+        vr = [float(l.get("via_radius_px", 0.0)) for l in phys_doc["layers"] if float(l.get("via_radius_px", 0.0)) > 2.0]
+        if vr:
+            return float(np.median(vr))
+    json_path = raw_path.with_suffix(".json")
+    if json_path.is_file():
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            bq = []
+            for sh in data.get("shapes", []):
+                if str(sh.get("label", "")).lower() == "baiquan" and len(sh.get("points", [])) >= 2:
+                    xs = [float(p[0]) for p in sh["points"]]
+                    ys = [float(p[1]) for p in sh["points"]]
+                    bq.append(0.5 * max(max(xs) - min(xs), max(ys) - min(ys)))
+            if bq:
+                return float(np.median(bq))
+        except Exception:
+            pass
+    for r in rois:
+        if r is not None:
+            bf = r[0]
+            sig_r = 0.5 * max((bf[2] - bf[0]) * w, (bf[3] - bf[1]) * h)
+            if sig_r > 4.0:
+                return 0.55 * sig_r
+    return 0.14 * min(w, h)
+
+
+def _transform_centers_xy(
+    cx_z: np.ndarray, cy_z: np.ndarray, rot_k: int, hflip: bool, h: int, w: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply exact same rot90 (counter-clockwise k times) + hflip to per-slice (cx, cy) coordinates."""
+    cx = cx_z.astype(np.float64, copy=True)
+    cy = cy_z.astype(np.float64, copy=True)
+    k = rot_k % 4
+    # np.rot90(vol, k, axes=(1, 2)) rotates (y, x) CCW:
+    #   k=1: new_y = (W-1) - x, new_x = y
+    #   k=2: new_y = (H-1) - y, new_x = (W-1) - x
+    #   k=3: new_y = x,         new_x = (H-1) - y
+    cur_h, cur_w = float(h), float(w)
+    if k == 1:
+        cx, cy = cy, (cur_w - 1.0) - cx
+        cur_h, cur_w = cur_w, cur_h
+    elif k == 2:
+        cx, cy = (cur_w - 1.0) - cx, (cur_h - 1.0) - cy
+    elif k == 3:
+        cx, cy = (cur_h - 1.0) - cy, cx
+        cur_h, cur_w = cur_w, cur_h
+    if hflip:
+        cx = (cur_w - 1.0) - cx
+    return cx, cy
+
+
+class SignalSeqPhysDataset(SignalSeqDataset):
+    """Physics-Informed Dual-Stream Dataset using C++ `bd_phys` (single source of truth)."""
+
+    def __init__(
+        self,
+        img_path: str | Path,
+        train: bool = True,
+        max_len: int = 512,
+        zflip_p: float = 0.5,
+        imgsz: int = DEFAULT_IMGSZ,
+        phys_label_dir: str | Path | None = None,
+        r_bins: int = 24,
+        n_theta: int = 36,
+        r_min_frac: float = 0.5,
+        r_max_frac: float = 3.0,
+    ):
+        """Initialize SignalSeqPhysDataset and precompute C++ 3D via axes per volume."""
+        super().__init__(img_path=img_path, train=train, max_len=max_len, zflip_p=zflip_p, imgsz=imgsz)
+        self.phys_label_dir = Path(phys_label_dir) if phys_label_dir else None
+        self.r_bins = int(r_bins)
+        self.n_theta = int(n_theta)
+        self.r_min_frac = float(r_min_frac)
+        self.r_max_frac = float(r_max_frac)
+        self.split_name = self.img_path.name
+        self._init_phys_metadata()
+
+    def _init_phys_metadata(self) -> None:
+        """Attach resolution_um, via_radius_px, P0 physics labels, and C++ EstimateViaAxis3D per-Z centers."""
+        bd_phys = _import_bd_phys()
+        for it in self.items:
+            rp = Path(it["raw"])
+            w, h, d = parse_raw_shape(rp)
+            res_um = parse_resolution_um(rp, default=6.0)
+            phys_doc = _load_phys_sidecar(rp, self.phys_label_dir, self.split_name)
+            via_r = _estimate_via_radius_fallback(rp, w, h, it.get("rois", []), phys_doc)
+
+            # Parse per-layer P0 physics targets aligned with it["layers"]
+            phys_targets = []
+            doc_layers = phys_doc.get("layers", []) if phys_doc else []
+            for li, (zf, zl) in enumerate(it["layers"]):
+                if li < len(doc_layers):
+                    st = doc_layers[li].get("strict", {})
+                    phys_targets.append(
+                        {
+                            "applied": bool(st.get("applied", False)),
+                            "z_refined": float(st.get("z_refined", 0.5 * (zf + zl))),
+                            "phys_first": int(st.get("phys_first", zf)),
+                            "phys_last": int(st.get("phys_last", zl)),
+                            "quality_q": float(st.get("quality_q", 0.0)),
+                        }
+                    )
+                else:
+                    phys_targets.append(
+                        {
+                            "applied": False,
+                            "z_refined": 0.5 * (zf + zl),
+                            "phys_first": int(zf),
+                            "phys_last": int(zl),
+                            "quality_q": 0.0,
+                        }
+                    )
+
+            # Precompute C++ 3D via axis once per volume (~3.8 ms/vol)
+            vol = load_raw_volume(rp)
+            ax = bd_phys.estimate_via_axis_3d(vol, cx_init=0.5 * w, cy_init=0.5 * h, pad_r=via_r, resolution_um=res_um)
+            it["res_um"] = res_um
+            it["via_r"] = via_r
+            it["phys_targets"] = phys_targets
+            it["cx_per_z"] = np.asarray(ax["cx_per_z"], dtype=np.float64)
+            it["cy_per_z"] = np.asarray(ax["cy_per_z"], dtype=np.float64)
+
+    def __getitem__(self, i: int) -> dict:
+        """Load volume, apply synchronized XY/Z augmentation, extract full-res C++ PhysicsProfile & 128x128 stack."""
+        bd_phys = _import_bd_phys()
+        it = self.items[i]
+        vol = load_raw_volume(it["raw"])  # (D, H, W) uint8
+        d, h, w = vol.shape
+        layers = list(it["layers"])
+        rois = list(it.get("rois", [None] * len(layers)))
+        phys_targets = [dict(pt) for pt in it["phys_targets"]]
+        cx_z = it["cx_per_z"].copy()
+        cy_z = it["cy_per_z"].copy()
+        via_r = float(it["via_r"])
+        res_um = float(it["res_um"])
+
+        if self.train:
+            k = random.randint(0, 3)
+            hflip = random.random() < 0.5
+            # Perturb hole center ±2 px to simulate real alignment jitter (full-res space)
+            dx_jit = random.uniform(-2.0, 2.0)
+            dy_jit = random.uniform(-2.0, 2.0)
+
+            vol_aug = np.rot90(vol, k, axes=(1, 2)) if k > 0 else vol
+            if hflip:
+                vol_aug = vol_aug[:, :, ::-1]
+            vol_aug = np.ascontiguousarray(vol_aug, dtype=np.uint8)
+            cx_z, cy_z = _transform_centers_xy(cx_z, cy_z, k, hflip, h, w)
+            cx_z = cx_z + dx_jit
+            cy_z = cy_z + dy_jit
+
+            # Extract full-resolution radial physics profile AFTER augmentation via C++ bd_phys
+            phys = bd_phys.extract_physics_profile(
+                vol_aug,
+                via_radius_px=via_r,
+                cx_per_z=cx_z,
+                cy_per_z=cy_z,
+                r_bins=self.r_bins,
+                n_theta=self.n_theta,
+                r_min_frac=self.r_min_frac,
+                r_max_frac=self.r_max_frac,
+                normalize=True,
+            )  # (3*R, D) float32
+
+            # Stream-S: downsample to imgsz and apply consistent small pixel shift
+            x = prepare_stack(vol_aug, size=self.imgsz, lo=it.get("lo"), hi=it.get("hi"))
+            sx = int(round(dx_jit * self.imgsz / max(1, w)))
+            sy = int(round(dy_jit * self.imgsz / max(1, h)))
+            if sx != 0 or sy != 0:
+                sh = np.zeros_like(x)
+                _, hs, ws = x.shape
+                y_src = slice(max(0, -sy), min(hs, hs - sy))
+                y_dst = slice(max(0, sy), min(hs, hs + sy))
+                x_src = slice(max(0, -sx), min(ws, ws - sx))
+                x_dst = slice(max(0, sx), min(ws, ws + sx))
+                sh[:, y_dst, x_dst] = x[:, y_src, x_src]
+                x = np.ascontiguousarray(sh, dtype=np.float32)
+
+            rois = [
+                None
+                if r is None
+                else (
+                    _transform_norm_box(r[0], k, hflip, sy, sx, self.imgsz, self.imgsz),
+                    _transform_norm_box(r[1], k, hflip, sy, sx, self.imgsz, self.imgsz),
+                )
+                for r in rois
+            ]
+
+            if random.random() < self.zflip_p:
+                x = np.ascontiguousarray(x[::-1])
+                phys = np.ascontiguousarray(phys[:, ::-1])
+                paired = sorted(
+                    (
+                        (
+                            d - 1 - b,
+                            d - 1 - a,
+                            None if r is None else (r[1], r[0]),
+                            {
+                                "applied": pt["applied"],
+                                "z_refined": (d - 1.0) - pt["z_refined"],
+                                "phys_first": d - 1 - pt["phys_last"],
+                                "phys_last": d - 1 - pt["phys_first"],
+                                "quality_q": pt["quality_q"],
+                            },
+                        )
+                        for (a, b), r, pt in zip(layers, rois, phys_targets)
+                    ),
+                    key=lambda t: (t[0], t[1]),
+                )
+                layers = [(a, b) for a, b, _, _ in paired]
+                rois = [r for _, _, r, _ in paired]
+                phys_targets = [pt for _, _, _, pt in paired]
+
+            if d > self.max_len:
+                w0 = self._sample_crop_start(d, self.max_len, layers)
+                w1 = w0 + self.max_len - 1
+                x = x[w0 : w0 + self.max_len]
+                phys = np.ascontiguousarray(phys[:, w0 : w0 + self.max_len])
+                new_layers, new_rois, new_pts = [], [], []
+                for (a, b), r, pt in zip(layers, rois, phys_targets):
+                    if b < w0 or a > w1:
+                        continue
+                    ca, cb = max(a, w0), min(b, w1)
+                    if r is not None:
+                        span = max(1, b - a)
+                        bf = _interp_box(r[0], r[1], (ca - a) / span)
+                        bl = _interp_box(r[0], r[1], (cb - a) / span)
+                        new_rois.append((bf, bl))
+                    else:
+                        new_rois.append(None)
+                    new_layers.append((ca - w0, cb - w0))
+                    new_pts.append(
+                        {
+                            "applied": pt["applied"] and (w0 <= pt["z_refined"] <= w1),
+                            "z_refined": float(np.clip(pt["z_refined"] - w0, 0.0, self.max_len - 1)),
+                            "phys_first": int(np.clip(pt["phys_first"] - w0, 0, self.max_len - 1)),
+                            "phys_last": int(np.clip(pt["phys_last"] - w0, 0, self.max_len - 1)),
+                            "quality_q": pt["quality_q"],
+                        }
+                    )
+                layers, rois, phys_targets = new_layers, new_rois, new_pts
+        else:
+            phys = bd_phys.extract_physics_profile(
+                vol,
+                via_radius_px=via_r,
+                cx_per_z=cx_z,
+                cy_per_z=cy_z,
+                r_bins=self.r_bins,
+                n_theta=self.n_theta,
+                r_min_frac=self.r_min_frac,
+                r_max_frac=self.r_max_frac,
+                normalize=True,
+            )
+            x = prepare_stack(vol, size=self.imgsz, lo=it.get("lo"), hi=it.get("hi"))
+
+        return {
+            "x": torch.from_numpy(x),
+            "phys": torch.from_numpy(phys),
+            "res_um": res_um,
+            "layers": layers,
+            "rois": rois,
+            "phys_targets": phys_targets,
+            "d": d,
+            "raw": it["raw"],
+        }
+
+
+def seq_phys_collate_fn(batch: list[dict]) -> dict:
+    """Collate variable-depth dual-stream samples with heteroscedastic physics supervision targets."""
+    b = len(batch)
+    lmax = max(s["x"].shape[0] for s in batch)
+    _, h, w = batch[0]["x"].shape
+    c_phys = batch[0]["phys"].shape[0]
+    hf, wf = max(1, h // 8), max(1, w // 8)
+
+    img = torch.zeros(b, lmax, h, w)
+    phys = torch.zeros(b, c_phys, lmax)
+    res_um = torch.zeros(b, 1)
+    valid = torch.zeros(b, lmax)
+    mask_t = torch.zeros(b, lmax)
+    mask_w = torch.ones(b, lmax)
+    heat_t = torch.zeros(b, lmax)
+    off_t = torch.zeros(b, lmax)
+    off_mask = torch.zeros(b, lmax)
+    hw_t = torch.zeros(b, lmax)
+    hw_mask = torch.zeros(b, lmax)
+    roi_mask = torch.zeros(b, lmax, hf, wf)
+    roi_valid = torch.zeros(b, lmax)
+
+    idx = torch.arange(lmax, dtype=torch.float32)
+    meta = []
+
+    for k, s in enumerate(batch):
+        n = s["x"].shape[0]
+        r_um = float(s.get("res_um", 6.0))
+        img[k, :n] = s["x"]
+        phys[k, :, :n] = s["phys"]
+        res_um[k, 0] = r_um
+        valid[k, :n] = 1.0
+
+        layers = s["layers"]
+        rois = s.get("rois") or [None] * len(layers)
+        pts = s.get("phys_targets") or [None] * len(layers)
+        has_roi = (len(layers) == 0) or all(r is not None for r in rois)
+        if has_roi:
+            roi_valid[k, :n] = 1.0
+
+        # Physical-unit Gaussian widths: high-q = 4.8 um (0.8 slice @ 6um), low-q = 13.2 um (2.2 slice @ 6um)
+        sigma_hi = max(0.8, 4.8 / max(0.5, r_um))
+        sigma_lo = max(2.2, 13.2 / max(0.5, r_um))
+        ign_pad = max(2, int(round(12.0 / max(0.5, r_um))))
+
+        phys_centers = []
+        for (a, bb), r, pt in zip(layers, rois, pts):
+            mask_t[k, a : bb + 1] = 1.0
+            high_q = bool(pt and pt.get("applied", False))
+            if high_q:
+                c = float(pt["z_refined"])
+                sig = sigma_hi
+                phys_centers.append(c)
+                c_int = int(round(c))
+                for z in range(max(0, c_int - 1), min(n, c_int + 2)):
+                    off_t[k, z] = float(np.clip(c - z, -1.5, 1.5))
+                    off_mask[k, z] = 1.0
+                hw_val = max(1.0, 0.5 * float(pt["phys_last"] - pt["phys_first"]))
+                for z in range(max(0, c_int - 2), min(n, c_int + 3)):
+                    hw_t[k, z] = hw_val
+                    hw_mask[k, z] = 1.0
+            else:
+                c = 0.5 * (a + bb)
+                sig = sigma_lo
+                phys_centers.append(None)
+                # Down-weight noisy human boundary bands [a-ign, a+ign] and [b-ign, b+ign]
+                mask_w[k, max(0, a - ign_pad) : min(n, a + ign_pad + 1)] = 0.3
+                mask_w[k, max(0, bb - ign_pad) : min(n, bb + ign_pad + 1)] = 0.3
+
+            heat_t[k] = torch.maximum(heat_t[k], torch.exp(-0.5 * ((idx - c) / sig) ** 2))
+
+            if has_roi and r is not None:
+                span = max(1, bb - a)
+                for z in range(a, bb + 1):
+                    bx1, by1, bx2, by2 = _interp_box(r[0], r[1], (z - a) / span)
+                    ix1 = max(0, min(wf - 1, int(np.floor(bx1 * wf))))
+                    iy1 = max(0, min(hf - 1, int(np.floor(by1 * hf))))
+                    ix2 = max(ix1 + 1, min(wf, int(np.ceil(bx2 * wf))))
+                    iy2 = max(iy1 + 1, min(hf, int(np.ceil(by2 * hf))))
+                    roi_mask[k, z, iy1:iy2, ix1:ix2] = 1.0
+
+        heat_t[k] *= valid[k]
+        mask_w[k] *= valid[k]
+        meta.append({"layers": layers, "phys_centers": phys_centers, "res_um": r_um, "d": s["d"], "raw": s["raw"]})
+
+    return {
+        "img": img,
+        "phys": phys,
+        "res_um": res_um,
+        "valid": valid,
+        "mask": mask_t,
+        "mask_w": mask_w,
+        "heat": heat_t,
+        "off_t": off_t,
+        "off_mask": off_mask,
+        "hw_t": hw_t,
+        "hw_mask": hw_mask,
+        "roi_mask": roi_mask,
+        "roi_valid": roi_valid,
+        "meta": meta,
+    }

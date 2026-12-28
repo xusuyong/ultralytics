@@ -84,3 +84,64 @@ def match_layers(
         used_g.add(gi)
         out.append((pi, gi, float(pred_centers[pi] - gt_centers[gi])))
     return out
+
+
+def decode_phys_layers(
+    mask_prob: np.ndarray,
+    heat_prob: np.ndarray,
+    off_raw: np.ndarray | None = None,
+    hw_raw: np.ndarray | None = None,
+    thr_mask: float = 0.5,
+    thr_peak: float = 0.3,
+    res_um: float = 6.0,
+    nms_um: float = 12.0,
+) -> list[dict]:
+    """Decode SignalSeqPhysNet 4-channel outputs into sub-slice signal layers with physical-unit NMS."""
+    m = np.asarray(mask_prob, dtype=np.float64)
+    h = np.asarray(heat_prob, dtype=np.float64)
+    z = len(h)
+    eff_res = max(0.5, float(res_um))
+    nms = max(2, int(round(nms_um / eff_res)))
+    peaks = _find_peaks(h, thr_peak, nms)
+
+    off = (1.5 * np.tanh(np.asarray(off_raw, dtype=np.float64))) if off_raw is not None else None
+    hw = np.log1p(np.exp(np.clip(np.asarray(hw_raw, dtype=np.float64), -20.0, 20.0))) if hw_raw is not None else None
+
+    layers: list[dict] = []
+    for j, p in enumerate(peaks):
+        if m[p] <= thr_mask:
+            continue
+        lo_b = (peaks[j - 1] + p) // 2 + 1 if j > 0 else 0
+        hi_b = (p + peaks[j + 1]) // 2 if j + 1 < len(peaks) else z - 1
+        a = p
+        while a > lo_b and m[a - 1] > thr_mask:
+            a -= 1
+        b = p
+        while b < hi_b and m[b + 1] > thr_mask:
+            b += 1
+
+        if off is not None:
+            # Heat-weighted sub-slice center from (z + offset(z)) in p ± 1 neighborhood
+            lo, hi = max(0, p - 1), min(z - 1, p + 1)
+            idx = np.arange(lo, hi + 1, dtype=np.float64)
+            w = np.maximum(h[lo : hi + 1], 1e-6)
+            center = float((w * (idx + off[lo : hi + 1])).sum() / w.sum())
+            center = float(np.clip(center, 0.0, max(0, z - 1)))
+        else:
+            lo, hi = max(0, p - 2), min(z - 1, p + 2)
+            idx = np.arange(lo, hi + 1, dtype=np.float64)
+            w = h[lo : hi + 1]
+            center = float((w * idx).sum() / max(w.sum(), 1e-9))
+
+        half_w = float(hw[p]) if hw is not None else 0.5 * float(b - a)
+        layers.append(
+            {
+                "center": center,
+                "first": int(a),
+                "last": int(b),
+                "half_width": half_w,
+                "score": float(h[p]),
+                "mask_at_peak": float(m[p]),
+            }
+        )
+    return layers
