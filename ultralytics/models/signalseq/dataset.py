@@ -21,6 +21,7 @@ Empty or missing `.txt` files represent negative samples (0 signal layers).
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -249,36 +250,80 @@ class SignalSeqDataset(Dataset):
         self.imgsz = int(imgsz)
         self._load_or_build_stats()
 
+    def _split_cache_path(self) -> Path:
+        """Return single YOLO-style cache file path `<dataset_root>/labels/<split>.cache`."""
+        parts = list(self.img_path.parts)
+        for idx in range(len(parts) - 1, -1, -1):
+            if parts[idx] == "images":
+                parts[idx] = "labels"
+                return Path(*parts).with_suffix(".cache")
+        return self.img_path.with_suffix(".cache")
+
+    def _item_cache_key(self, rp: Path) -> str:
+        """Return stable relative path key for an item inside the split cache."""
+        try:
+            return rp.relative_to(self.img_path).as_posix()
+        except ValueError:
+            return rp.name
+
+    @staticmethod
+    def _read_split_cache(cache_path: Path) -> dict[str, dict]:
+        """Read unified split cache entries (`version == 2`) from `<split>.cache`."""
+        if not cache_path.is_file():
+            return {}
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+                return raw["entries"]
+        except Exception:
+            pass
+        return {}
+
+    @staticmethod
+    def _write_split_cache(cache_path: Path, entries: dict[str, dict]) -> None:
+        """Atomically write unified split cache to `<split>.cache`."""
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_suffix(f".cache.tmp.{os.getpid()}")
+            tmp_path.write_text(
+                json.dumps({"version": 2, "entries": entries}, indent=2, sort_keys=True, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            pass
+
     def _load_or_build_stats(self) -> None:
-        """Load cached 1%/99% percentile `(lo, hi)` stats per volume, computing and saving any missing entries."""
-        cache_path = self.img_path / ".signalseq_stats.json"
-        cache: dict[str, dict] = {}
-        if cache_path.exists():
-            try:
-                cache = json.loads(cache_path.read_text(encoding="utf-8"))
-            except Exception:
-                cache = {}
+        """Load cached 1%/99% percentile `(lo, hi)` stats from `labels/<split>.cache`, updating any missing entries."""
+        cache_path = self._split_cache_path()
+        old_entries = self._read_split_cache(cache_path)
+        new_entries: dict[str, dict] = {}
         dirty = False
+
         for it in self.items:
             rp = Path(it["raw"])
-            try:
-                rel = rp.relative_to(self.img_path).as_posix()
-            except ValueError:
-                rel = rp.name
-            fsize = rp.stat().st_size
-            entry = cache.get(rel)
-            if isinstance(entry, dict) and entry.get("size") == fsize and "lo" in entry and "hi" in entry:
+            key = self._item_cache_key(rp)
+            st = rp.stat()
+            entry = old_entries.get(key)
+            if (
+                isinstance(entry, dict)
+                and entry.get("size") == st.st_size
+                and entry.get("mtime_ns") == st.st_mtime_ns
+                and "lo" in entry
+                and "hi" in entry
+            ):
                 it["lo"], it["hi"] = int(entry["lo"]), int(entry["hi"])
+                new_entries[key] = dict(entry)
             else:
                 lo, hi = compute_volume_percentiles(load_raw_volume(rp))
                 it["lo"], it["hi"] = lo, hi
-                cache[rel] = {"size": fsize, "lo": lo, "hi": hi}
+                new_entry = dict(entry) if isinstance(entry, dict) else {}
+                new_entry.update({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "lo": lo, "hi": hi})
+                new_entries[key] = new_entry
                 dirty = True
-        if dirty:
-            try:
-                cache_path.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
-            except OSError:
-                pass
+
+        if new_entries and (dirty or set(new_entries.keys()) != set(old_entries.keys())):
+            self._write_split_cache(cache_path, new_entries)
 
     def __len__(self) -> int:
         """Return total number of volumes."""
@@ -483,8 +528,205 @@ def _load_phys_sidecar(raw_path: Path, phys_dir: Path | None, split_name: str) -
     return None
 
 
-def _estimate_via_radius_fallback(raw_path: Path, w: int, h: int, rois: list[LayerRoi], phys_doc: dict | None) -> float:
-    """Resolve via radius prior (px) from P0 phys sidecar, xanylabeling .json baiquan, or ROI box."""
+def _estimate_via_radius_from_vol(vol: np.ndarray) -> float:
+    """Estimate copper via outer wall radius (px) from median slices when no baiquan/.phys.json prior exists."""
+    d, h, w = vol.shape
+    cx, cy = 0.5 * w, 0.5 * h
+    z_idxs = np.linspace(max(0, int(0.2 * d)), min(d - 1, int(0.8 * d)), num=min(9, d), dtype=int)
+    med = np.median(vol[z_idxs].astype(np.float32), axis=0)
+
+    r_min = max(4, int(round(0.06 * min(w, h))))
+    r_max_search = max(r_min + 4, int(round(0.28 * min(w, h))))
+    r_max_prof = max(r_max_search + 6, int(round(0.42 * min(w, h))))
+    thetas = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False)
+    cos_t, sin_t = np.cos(thetas), np.sin(thetas)
+
+    rs = np.arange(r_min, r_max_prof + 1)
+    vs = np.empty(len(rs), dtype=np.float32)
+    for idx, r in enumerate(rs):
+        xs = np.clip(np.round(cx + r * cos_t).astype(int), 0, w - 1)
+        ys = np.clip(np.round(cy + r * sin_t).astype(int), 0, h - 1)
+        vs[idx] = float(med[ys, xs].mean())
+
+    in_wall = rs <= r_max_search
+    pk_i = int(np.argmax(vs[in_wall]))
+    r_pk, v_pk = int(rs[pk_i]), float(vs[pk_i])
+    outer_vals = vs[rs > r_max_search]
+    bg = float(np.percentile(outer_vals, 30)) if len(outer_vals) > 0 else float(np.percentile(vs, 30))
+    thr_wall = bg + 0.35 * max(1.0, v_pk - bg)
+
+    outer_r = r_pk
+    for k in range(pk_i + 1, min(len(rs), pk_i + 10)):
+        if vs[k] <= thr_wall:
+            outer_r = int(rs[k])
+            break
+    return float(outer_r)
+
+
+def _compute_physical_peak_target(
+    vol: np.ndarray,
+    zf: int,
+    zl: int,
+    via_r: float,
+    res_um: float = 6.0,
+    sig_r: float = 0.0,
+    max_shift_um: float = 40.0,
+) -> dict:
+    """Compute C++-aligned XY Sobel physical focus peak target for a single layer [zf, zl] on the fly."""
+    d, h, w = vol.shape
+    z_ref = 0.5 * (zf + zl)
+    out = {
+        "applied": False,
+        "z_refined": float(z_ref),
+        "phys_first": int(zf),
+        "phys_last": int(zl),
+        "quality_q": 0.0,
+    }
+    if not math.isfinite(via_r) or via_r <= 2.0 or w < 16 or h < 16:
+        return out
+    i0 = max(0, int(zf))
+    i1 = min(d - 1, int(zl))
+    n = i1 - i0 + 1
+    if n < 3:
+        return out
+
+    cx_f, cy_f = 0.5 * w, 0.5 * h
+    half_dim = 0.5 * min(w, h)
+    r_in = max(via_r + 2.5, 1.25 * via_r)
+    r_out_via = 2.25 * via_r
+    r_out_sig = min(1.15 * sig_r + 3.0, 3.8 * via_r) if (math.isfinite(sig_r) and sig_r > 0.0) else 0.0
+    r_out = min(max(r_out_via, r_out_sig), half_dim - 2.0)
+    if r_out < r_in + 2.0:
+        return out
+
+    i_mid = i0 + (i1 - i0) // 2
+    refs = np.stack([vol[i0], vol[i_mid], vol[i1]], axis=0)
+    col_128 = np.all(refs == 128, axis=(0, 1))
+    row_128 = np.all(refs == 128, axis=(0, 2))
+    x_lo, x_hi, y_lo, y_hi = 0, w - 1, 0, h - 1
+    trim_l = trim_r = trim_t = trim_b = False
+    while x_lo <= x_hi and col_128[x_lo]:
+        x_lo += 1
+        trim_l = True
+    while x_hi >= x_lo and col_128[x_hi]:
+        x_hi -= 1
+        trim_r = True
+    while y_lo <= y_hi and row_128[y_lo]:
+        y_lo += 1
+        trim_t = True
+    while y_hi >= y_lo and row_128[y_hi]:
+        y_hi -= 1
+        trim_b = True
+
+    x_lo = max(1, x_lo + (1 if trim_l else 0))
+    x_hi = min(w - 2, x_hi - (1 if trim_r else 0))
+    y_lo = max(1, y_lo + (1 if trim_t else 0))
+    y_hi = min(h - 2, y_hi - (1 if trim_b else 0))
+    if x_lo > x_hi or y_lo > y_hi:
+        return out
+
+    bx0 = max(x_lo, int(math.floor(cx_f - r_out)))
+    bx1 = min(x_hi, int(math.ceil(cx_f + r_out)))
+    by0 = max(y_lo, int(math.floor(cy_f - r_out)))
+    by1 = min(y_hi, int(math.ceil(cy_f + r_out)))
+    if bx0 > bx1 or by0 > by1:
+        return out
+
+    yy, xx = np.mgrid[by0 : by1 + 1, bx0 : bx1 + 1]
+    r2 = (xx - cx_f) ** 2 + (yy - cy_f) ** 2
+    mask = (r2 >= r_in * r_in) & (r2 <= r_out * r_out)
+    if int(mask.sum()) < 32:
+        return out
+
+    eff_res = res_um if (math.isfinite(res_um) and res_um > 0.1) else 6.0
+    sigma_slices = max(0.8, 6.0 / eff_res)
+    pad_rad = 1 if sigma_slices <= 0.85 else max(1, int(math.ceil(2.5 * sigma_slices)))
+    ext_lo = max(0, i0 - pad_rad)
+    ext_hi = min(d - 1, i1 + pad_rad)
+    ext_n = ext_hi - ext_lo + 1
+    inner_off = i0 - ext_lo
+
+    sub = vol[ext_lo : ext_hi + 1, by0 - 1 : by1 + 2, bx0 - 1 : bx1 + 2].astype(np.float64)
+    gx = (
+        -sub[:, :-2, :-2]
+        + sub[:, :-2, 2:]
+        - 2.0 * sub[:, 1:-1, :-2]
+        + 2.0 * sub[:, 1:-1, 2:]
+        - sub[:, 2:, :-2]
+        + sub[:, 2:, 2:]
+    )
+    gy = (
+        -sub[:, :-2, :-2]
+        - 2.0 * sub[:, :-2, 1:-1]
+        - sub[:, :-2, 2:]
+        + sub[:, 2:, :-2]
+        + 2.0 * sub[:, 2:, 1:-1]
+        + sub[:, 2:, 2:]
+    )
+    ext_profile = np.hypot(gx, gy)[:, mask].mean(axis=1)
+
+    sm = np.zeros(n, dtype=np.float64)
+    if sigma_slices <= 0.85:
+        for k in range(n):
+            c = inner_off + k
+            sm[k] = 0.25 * ext_profile[max(0, c - 1)] + 0.50 * ext_profile[c] + 0.25 * ext_profile[min(ext_n - 1, c + 1)]
+    else:
+        ds = np.arange(-pad_rad, pad_rad + 1, dtype=np.float64)
+        kern = np.exp(-0.5 * (ds / sigma_slices) ** 2)
+        kern /= kern.sum()
+        for k in range(n):
+            idxs = np.clip(inner_off + k + np.arange(-pad_rad, pad_rad + 1), 0, ext_n - 1)
+            sm[k] = float(np.dot(ext_profile[idxs], kern))
+
+    best_idx = int(np.argmax(sm))
+    vmax = float(sm[best_idx])
+    vmin = float(sm.min())
+    end_max = float(max(sm[0], sm[-1]))
+    rel_drop_both = ((vmax - end_max) / vmax) if vmax > 1e-9 else 0.0
+    if vmax < 1e-6 or best_idx <= 0 or best_idx >= n - 1 or rel_drop_both < 0.03:
+        return out
+
+    y0, y1, y2 = sm[best_idx - 1], sm[best_idx], sm[best_idx + 1]
+    denom = y0 - 2.0 * y1 + y2
+    z_parab = float(i0 + best_idx)
+    if abs(denom) > 1e-9:
+        z_parab += max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+
+    thr = max(end_max, vmin + 0.70 * (vmax - vmin))
+    lo, hi = best_idx, best_idx
+    while lo > 0 and sm[lo - 1] >= thr:
+        lo -= 1
+    while hi < n - 1 and sm[hi + 1] >= thr:
+        hi += 1
+    ks = np.arange(lo, hi + 1, dtype=np.float64)
+    ex = np.maximum(0.0, sm[lo : hi + 1] - thr)
+    ws = ex * ex
+    sum_w = float(ws.sum())
+    z_cand = float((ws * (i0 + ks)).sum() / sum_w) if sum_w > 1e-12 else z_parab
+
+    half_thr = max(end_max, vmin + 0.50 * (vmax - vmin))
+    a_p, b_p = best_idx, best_idx
+    while a_p > 0 and sm[a_p - 1] >= half_thr:
+        a_p -= 1
+    while b_p < n - 1 and sm[b_p + 1] >= half_thr:
+        b_p += 1
+    out["phys_first"] = int(i0 + a_p)
+    out["phys_last"] = int(i0 + b_p)
+
+    max_shift_px = max(2.5, max_shift_um / eff_res)
+    if abs(z_cand - z_ref) > max_shift_px:
+        return out
+
+    out["applied"] = True
+    out["z_refined"] = round(z_cand, 4)
+    out["quality_q"] = round(max(0.0, min(1.0, (rel_drop_both - 0.03) / 0.17)), 4)
+    return out
+
+
+def _estimate_via_radius_fallback(
+    raw_path: Path, w: int, h: int, rois: list[LayerRoi], phys_doc: dict | None, vol: np.ndarray | None = None
+) -> float:
+    """Resolve via radius prior (px) from P0 phys sidecar, xanylabeling .json baiquan, ROI box, or volume radial profile."""
     if phys_doc and phys_doc.get("layers"):
         vr = [float(l.get("via_radius_px", 0.0)) for l in phys_doc["layers"] if float(l.get("via_radius_px", 0.0)) > 2.0]
         if vr:
@@ -509,6 +751,8 @@ def _estimate_via_radius_fallback(raw_path: Path, w: int, h: int, rois: list[Lay
             sig_r = 0.5 * max((bf[2] - bf[0]) * w, (bf[3] - bf[1]) * h)
             if sig_r > 4.0:
                 return 0.55 * sig_r
+    if vol is not None:
+        return _estimate_via_radius_from_vol(vol)
     return 0.14 * min(w, h)
 
 
@@ -563,25 +807,101 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         self.split_name = self.img_path.name
         self._init_phys_metadata()
 
+    def _load_or_build_stats(self) -> None:
+        """Deferred to `_init_phys_metadata` so `(lo, hi)` percentiles and physics targets share one volume read & cache write."""
+        pass
+
     def _init_phys_metadata(self) -> None:
-        """Attach resolution_um, via_radius_px, P0 physics labels, and C++ EstimateViaAxis3D per-Z centers."""
+        """Attach `(lo, hi)` percentiles, resolution_um, via_radius_px, physics focus targets (cached in `<split>.cache`), and 3D via axes."""
         bd_phys = _import_bd_phys()
+        cache_path = self._split_cache_path()
+        old_entries = self._read_split_cache(cache_path)
+
+        new_entries: dict[str, dict] = {}
+        cache_dirty = False
+        n_sidecar = 0
+        n_cached = 0
+        n_computed = 0
+        n_applied = 0
+        n_layers_tot = 0
+
         for it in self.items:
             rp = Path(it["raw"])
+            key = self._item_cache_key(rp)
             w, h, d = parse_raw_shape(rp)
             res_um = parse_resolution_um(rp, default=6.0)
-            phys_doc = _load_phys_sidecar(rp, self.phys_label_dir, self.split_name)
-            via_r = _estimate_via_radius_fallback(rp, w, h, it.get("rois", []), phys_doc)
+            vol = load_raw_volume(rp)
+            st_raw = rp.stat()
+            sig_layers = [[int(a), int(b)] for a, b in it["layers"]]
 
-            # Parse per-layer P0 physics targets aligned with it["layers"]
+            cached = old_entries.get(key)
+            file_match = (
+                isinstance(cached, dict)
+                and cached.get("size") == st_raw.st_size
+                and cached.get("mtime_ns") == st_raw.st_mtime_ns
+            )
+
+            # 1) 1%/99% percentile stats (lo, hi)
+            if file_match and "lo" in cached and "hi" in cached:
+                lo, hi = int(cached["lo"]), int(cached["hi"])
+            else:
+                lo, hi = compute_volume_percentiles(vol)
+                cache_dirty = True
+            it["lo"], it["hi"] = lo, hi
+
+            # 2) Physics focus targets: explicit sidecar > unified `<split>.cache` > auto-compute
+            phys_doc = _load_phys_sidecar(rp, self.phys_label_dir, self.split_name)
+            source = "sidecar" if phys_doc is not None else ""
+
+            if phys_doc is None and file_match:
+                cached_phys = cached.get("phys")
+                if isinstance(cached_phys, dict) and cached_phys.get("layers_key") == sig_layers:
+                    phys_doc = cached_phys
+                    source = "cache"
+
+            rois = it.get("rois", [])
+            via_r = _estimate_via_radius_fallback(rp, w, h, rois, phys_doc, vol=vol)
+
+            if phys_doc is None:
+                auto_layers = []
+                for li, (zf, zl) in enumerate(it["layers"]):
+                    sig_r = 0.0
+                    if li < len(rois) and rois[li] is not None:
+                        bf = rois[li][0]
+                        sig_r = 0.5 * max((bf[2] - bf[0]) * w, (bf[3] - bf[1]) * h)
+                    pt = _compute_physical_peak_target(vol, zf, zl, via_r=via_r, res_um=res_um, sig_r=sig_r)
+                    auto_layers.append({"layer_idx": li, "via_radius_px": round(via_r, 2), "strict": pt})
+                phys_doc = {"layers_key": sig_layers, "layers": auto_layers}
+                source = "computed"
+                cache_dirty = True
+
+            entry_out: dict = {"size": st_raw.st_size, "mtime_ns": st_raw.st_mtime_ns, "lo": lo, "hi": hi}
+            if source in ("cache", "computed"):
+                entry_out["phys"] = phys_doc
+            elif file_match and isinstance(cached.get("phys"), dict):
+                entry_out["phys"] = cached["phys"]
+            new_entries[key] = entry_out
+
+            if source == "sidecar":
+                n_sidecar += 1
+            elif source == "cache":
+                n_cached += 1
+            else:
+                n_computed += 1
+
+            # Parse per-layer physics targets aligned with it["layers"]
             phys_targets = []
             doc_layers = phys_doc.get("layers", []) if phys_doc else []
             for li, (zf, zl) in enumerate(it["layers"]):
+                n_layers_tot += 1
                 if li < len(doc_layers):
                     st = doc_layers[li].get("strict", {})
+                    applied = bool(st.get("applied", False))
+                    if applied:
+                        n_applied += 1
                     phys_targets.append(
                         {
-                            "applied": bool(st.get("applied", False)),
+                            "applied": applied,
                             "z_refined": float(st.get("z_refined", 0.5 * (zf + zl))),
                             "phys_first": int(st.get("phys_first", zf)),
                             "phys_last": int(st.get("phys_last", zl)),
@@ -600,13 +920,21 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                     )
 
             # Precompute C++ 3D via axis once per volume (~3.8 ms/vol)
-            vol = load_raw_volume(rp)
             ax = bd_phys.estimate_via_axis_3d(vol, cx_init=0.5 * w, cy_init=0.5 * h, pad_r=via_r, resolution_um=res_um)
             it["res_um"] = res_um
             it["via_r"] = via_r
             it["phys_targets"] = phys_targets
             it["cx_per_z"] = np.asarray(ax["cx_per_z"], dtype=np.float64)
             it["cy_per_z"] = np.asarray(ax["cy_per_z"], dtype=np.float64)
+
+        if new_entries and (cache_dirty or set(new_entries.keys()) != set(old_entries.keys())):
+            self._write_split_cache(cache_path, new_entries)
+
+        print(
+            f"[SignalSeqPhysDataset:{self.split_name}] {len(self.items)} vols "
+            f"(sidecar={n_sidecar}, cache={n_cached}, auto_computed={n_computed}) | "
+            f"phys_peak applied={n_applied}/{n_layers_tot} layers -> {cache_path}"
+        )
 
     def __getitem__(self, i: int) -> dict:
         """Load volume, apply synchronized XY/Z augmentation, extract full-res C++ PhysicsProfile & 128x128 stack."""
