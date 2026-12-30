@@ -16,7 +16,7 @@ from ultralytics.nn.tasks import SignalSeqModel, load_checkpoint
 from ultralytics.utils import DEFAULT_CFG, LOGGER, RANK
 from ultralytics.utils.torch_utils import strip_optimizer, unwrap_model
 
-from .dataset import DEFAULT_IMGSZ, SignalSeqDataset, SignalSeqPhysDataset, seq_collate_fn, seq_phys_collate_fn
+from .dataset import DEFAULT_IMGSZ, DEFAULT_MAX_LEN, SignalSeqDataset, SignalSeqPhysDataset, seq_collate_fn, seq_phys_collate_fn
 from .val import SignalSeqPhysValidator, SignalSeqValidator, resolve_signalseq_data
 
 
@@ -154,7 +154,7 @@ class SignalSeqTrainer(BaseTrainer):
     def build_dataset(self, img_path: str, mode: str = "train", batch=None) -> SignalSeqDataset:
         """Build SignalSeqDataset (v1) or SignalSeqPhysDataset (dual-stream PhysNet)."""
         is_train = mode == "train"
-        max_len = int(self.seq_opts.get("max_len", 512))
+        max_len = int(self.seq_opts.get("max_len", DEFAULT_MAX_LEN))
         zflip_p = 0.0 if (not is_train or self.seq_opts.get("no_zflip", False)) else 0.5
         if self._is_phys_mode():
             return SignalSeqPhysDataset(

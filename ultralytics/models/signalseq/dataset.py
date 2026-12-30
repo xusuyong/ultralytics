@@ -33,6 +33,7 @@ import torch
 from torch.utils.data import Dataset
 
 DEFAULT_IMGSZ = 128
+DEFAULT_MAX_LEN = 1024
 HEAT_SIGMA = 1.5
 RAW_SHAPE_RE = re.compile(r"_ROI-(\d+)x(\d+)x(\d+)")
 
@@ -237,7 +238,7 @@ class SignalSeqDataset(Dataset):
         self,
         img_path: str | Path,
         train: bool = True,
-        max_len: int = 512,
+        max_len: int = DEFAULT_MAX_LEN,
         zflip_p: float = 0.5,
         imgsz: int = DEFAULT_IMGSZ,
     ):
@@ -788,7 +789,7 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         self,
         img_path: str | Path,
         train: bool = True,
-        max_len: int = 512,
+        max_len: int = DEFAULT_MAX_LEN,
         zflip_p: float = 0.5,
         imgsz: int = DEFAULT_IMGSZ,
         phys_label_dir: str | Path | None = None,

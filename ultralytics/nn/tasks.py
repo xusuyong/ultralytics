@@ -1203,7 +1203,48 @@ class SignalSeqModel(BaseModel):
                 head._last_aux_s = None
                 head._last_aux_p = None
 
+        enc_chunk = int(getattr(self, "enc_chunk_size", 256))
+        use_chunk_ckpt = (
+            is_seq_head
+            and self.training
+            and torch.is_grad_enabled()
+            and not getattr(head, "export", False)
+            and not profile
+            and not embed
+            and enc_chunk > 0
+            and (b * z) > enc_chunk
+        )
+
         try:
+            if use_chunk_ckpt:
+                tap_f = [head.f] if isinstance(head.f, int) else list(head.f)
+                enc_has_grad = x.requires_grad or any(p.requires_grad for p in self.model[:-1].parameters())
+
+                def _run_2d_chunk(x_c: torch.Tensor) -> tuple[torch.Tensor, ...]:
+                    yc = []
+                    cur = x_c
+                    for m in self.model[:-1]:
+                        if m.f != -1:
+                            cur = yc[m.f] if isinstance(m.f, int) else [cur if j == -1 else yc[j] for j in m.f]
+                        cur = m(cur)
+                        yc.append(cur if (m.i in self.save) else None)
+                    return tuple(cur if j == -1 else yc[j] for j in tap_f)
+
+                n_tot = x.shape[0]
+                tap_chunks: list[list[torch.Tensor]] = [[] for _ in tap_f]
+                for s0 in range(0, n_tot, enc_chunk):
+                    x_sub = x[s0 : s0 + enc_chunk]
+                    if enc_has_grad:
+                        outs = torch.utils.checkpoint.checkpoint(_run_2d_chunk, x_sub, use_reentrant=False)
+                    else:
+                        with torch.no_grad():
+                            outs = _run_2d_chunk(x_sub)
+                    for ti, t_out in enumerate(outs):
+                        tap_chunks[ti].append(t_out)
+                merged_taps = [torch.cat(tc, dim=0) for tc in tap_chunks]
+                head_in = merged_taps[0] if isinstance(head.f, int) else merged_taps
+                return head(head_in)
+
             y, dt, embeddings = [], [], []
             embed_set = frozenset(embed) if embed else {-1}
             max_idx = max(embed_set)
