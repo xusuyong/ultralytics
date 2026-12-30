@@ -44,7 +44,16 @@ class _SeqDataLoader(DataLoader):
 class SignalSeqTrainer(BaseTrainer):
     """Trainer for 2.5D SignalSeq models inheriting Ultralytics BaseTrainer."""
 
-    _EXTRA_KEYS = ("max_len", "enc_chunk", "no_zflip", "freeze_enc", "freeze_enc_bn", "phys_label_dir", "phys_mode")
+    _EXTRA_KEYS = (
+        "max_len",
+        "enc_chunk",
+        "no_zflip",
+        "freeze_enc",
+        "freeze_enc_bn",
+        "phys_label_dir",
+        "phys_mode",
+        "phys_target_domain",
+    )
 
     def __init__(
         self,
@@ -168,6 +177,7 @@ class SignalSeqTrainer(BaseTrainer):
                 zflip_p=zflip_p,
                 imgsz=int(self.args.imgsz),
                 phys_label_dir=self.seq_opts.get("phys_label_dir"),
+                phys_target_domain=str(self.seq_opts.get("phys_target_domain", "input")),
             )
         return SignalSeqDataset(
             img_path,
@@ -232,6 +242,7 @@ class SignalSeqTrainer(BaseTrainer):
                 args=self.args,
                 _callbacks=self.callbacks,
                 phys_label_dir=self.seq_opts.get("phys_label_dir"),
+                phys_target_domain=str(self.seq_opts.get("phys_target_domain", "input")),
             )
         self.loss_names = ("mask_loss", "dice_loss", "center_loss", "roi_loss")
         return SignalSeqValidator(self.test_loader, save_dir=self.save_dir, args=self.args, _callbacks=self.callbacks)

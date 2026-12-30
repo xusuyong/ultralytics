@@ -585,3 +585,26 @@ class TestSignalSeqPhysNet:
         assert onnx_p.exists()
         preds = SignalSeq(str(onnx_p))(str(tmp_path / "ds_phys" / "images" / "val"), imgsz=32, device="cpu")
         assert len(preds) == 1
+
+    def test_phys_target_domain_cache_isolation(self, tmp_path):
+        """Verify switching phys_target_domain ('input' vs 'fullres') invalidates and tags split cache cleanly."""
+        import json
+        from ultralytics.models.signalseq.dataset import SignalSeqPhysDataset
+
+        _build_synthetic_dataset(
+            tmp_path / "ds_dom",
+            train_specs=[(24, [(6, 12)])],
+            val_specs=[(24, [(8, 14)])],
+        )
+        img_train = tmp_path / "ds_dom" / "images" / "train"
+        cache_p = tmp_path / "ds_dom" / "labels" / "train.cache"
+
+        ds_in = SignalSeqPhysDataset(img_train, train=False, imgsz=32, phys_target_domain="input")
+        assert ds_in.phys_target_domain == "input"
+        doc1 = json.loads(cache_p.read_text(encoding="utf-8"))
+        assert next(iter(doc1["entries"].values()))["phys"]["domain"] == "input_32"
+
+        ds_full = SignalSeqPhysDataset(img_train, train=False, imgsz=32, phys_target_domain="fullres")
+        assert ds_full.phys_target_domain == "fullres"
+        doc2 = json.loads(cache_p.read_text(encoding="utf-8"))
+        assert next(iter(doc2["entries"].values()))["phys"]["domain"] == "fullres"

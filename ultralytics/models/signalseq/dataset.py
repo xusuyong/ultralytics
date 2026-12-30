@@ -748,8 +748,20 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         zflip_p: float = 0.5,
         imgsz: int = DEFAULT_IMGSZ,
         phys_label_dir: str | Path | None = None,
+        phys_target_domain: str = "input",
     ):
-        """Initialize SignalSeqPhysDataset (zero external C++ binding or polar profile required)."""
+        """Initialize SignalSeqPhysDataset (zero external C++ binding or polar profile required).
+
+        Args:
+            phys_target_domain: Domain for auto-computed Sobel focus-peak teacher targets:
+                - `"input"` (default): `imgsz x imgsz` preprocessed stack (`prepare_stack`), matching the model's
+                  in-graph Cartesian Sobel stream (higher SNR & coverage on large pads, ~0.2 px from fullres).
+                - `"fullres"`: original full-resolution volume (for ablation comparison against C++ post-processing).
+        """
+        dom = str(phys_target_domain or "input").lower()
+        if dom not in {"input", "fullres"}:
+            raise ValueError(f"Unsupported phys_target_domain={phys_target_domain!r}; expected 'input' or 'fullres'")
+        self.phys_target_domain = dom
         super().__init__(img_path=img_path, train=train, max_len=max_len, zflip_p=zflip_p, imgsz=imgsz)
         self.phys_label_dir = Path(phys_label_dir) if phys_label_dir else None
         self.split_name = self.img_path.name
@@ -763,6 +775,7 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         """Attach `(lo, hi)` percentiles, resolution_um, and heteroscedastic physical focus peak targets (cached in `<split>.cache`)."""
         cache_path = self._split_cache_path()
         old_entries = self._read_split_cache(cache_path)
+        domain_key = f"input_{self.imgsz}" if self.phys_target_domain == "input" else "fullres"
 
         new_entries: dict[str, dict] = {}
         cache_dirty = False
@@ -791,7 +804,11 @@ class SignalSeqPhysDataset(SignalSeqDataset):
             source = "sidecar" if phys_doc is not None else ""
             if phys_doc is None and file_match:
                 cached_phys = cached.get("phys")
-                if isinstance(cached_phys, dict) and cached_phys.get("layers_key") == sig_layers:
+                if (
+                    isinstance(cached_phys, dict)
+                    and cached_phys.get("layers_key") == sig_layers
+                    and cached_phys.get("domain") == domain_key
+                ):
                     phys_doc = cached_phys
                     source = "cache"
 
@@ -810,15 +827,27 @@ class SignalSeqPhysDataset(SignalSeqDataset):
             if phys_doc is None:
                 rois = it.get("rois", [])
                 via_r = _estimate_via_radius_fallback(rp, w, h, rois, None, vol=vol)
+                if self.phys_target_domain == "input":
+                    x_in = prepare_stack(vol, size=self.imgsz, lo=lo, hi=hi)
+                    vol_eval = np.clip(np.round(x_in * 255.0), 0, 255).astype(np.uint8)
+                    scale_xy = 0.5 * (float(self.imgsz) / max(1.0, float(w)) + float(self.imgsz) / max(1.0, float(h)))
+                    via_r_eval = via_r * scale_xy
+                else:
+                    vol_eval = vol
+                    scale_xy = 1.0
+                    via_r_eval = via_r
+
                 auto_layers = []
                 for li, (zf, zl) in enumerate(it["layers"]):
                     sig_r = 0.0
                     if li < len(rois) and rois[li] is not None:
                         bf = rois[li][0]
                         sig_r = 0.5 * max((bf[2] - bf[0]) * w, (bf[3] - bf[1]) * h)
-                    pt = _compute_physical_peak_target(vol, zf, zl, via_r=via_r, res_um=res_um, sig_r=sig_r)
-                    auto_layers.append({"layer_idx": li, "via_radius_px": round(via_r, 2), "strict": pt})
-                phys_doc = {"layers_key": sig_layers, "layers": auto_layers}
+                    pt = _compute_physical_peak_target(
+                        vol_eval, zf, zl, via_r=via_r_eval, res_um=res_um, sig_r=sig_r * scale_xy
+                    )
+                    auto_layers.append({"layer_idx": li, "via_radius_px": round(via_r_eval, 2), "strict": pt})
+                phys_doc = {"domain": domain_key, "layers_key": sig_layers, "layers": auto_layers}
                 source = "computed"
                 cache_dirty = True
 
@@ -872,7 +901,7 @@ class SignalSeqPhysDataset(SignalSeqDataset):
             self._write_split_cache(cache_path, new_entries)
 
         print(
-            f"[SignalSeqPhysDataset:{self.split_name}] {len(self.items)} vols "
+            f"[SignalSeqPhysDataset:{self.split_name}] domain={domain_key} | {len(self.items)} vols "
             f"(sidecar={n_sidecar}, cache={n_cached}, auto_computed={n_computed}) | "
             f"phys_peak applied={n_applied}/{n_layers_tot} layers -> {cache_path}"
         )
