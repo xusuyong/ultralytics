@@ -280,7 +280,8 @@ class SignalSeq(Model):
                 "names": str(getattr(export_model, "names", {0: "mask", 1: "center"})),
             }
             if is_phys:
-                meta_dict["sobel_mode"] = "in_graph_cartesian_3x3"
+                meta_dict["sobel_mode"] = "in_graph_cartesian_3x3_coherent"
+                meta_dict["phys_grid_channels"] = "s_coh,coh_ratio,g_avg"
             for k, v in meta_dict.items():
                 meta = m_onnx.metadata_props.add()
                 meta.key, meta.value = k, v
@@ -288,6 +289,6 @@ class SignalSeq(Model):
         except Exception as e:
             LOGGER.warning(f"SignalSeq ONNX metadata/simplify skipped: {e}")
 
-        tag = "SignalSeqPhysNet (in-graph Cartesian Sobel)" if is_phys else "SignalSeq"
+        tag = "SignalSeqPhysNet (in-graph Cartesian Coherent Sobel)" if is_phys else "SignalSeq"
         LOGGER.info(f"{tag} ONNX export success (imgsz={imgsz}, dynamic_Z={dynamic}) -> {onnx_path}")
         return str(onnx_path)

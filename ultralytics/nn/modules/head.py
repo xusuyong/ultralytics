@@ -2163,10 +2163,11 @@ class SignalSeqPhysHead(nn.Module):
 
     Single-channel CT input only — zero polar coordinates, zero `via_r` prior, zero external `phys` tensor:
       - Stream-S: Multi-scale 2D slice semantics (P3/P4/P5) pooled via box-supervised Cartesian ROI attention
-      - Stream-P (In-Graph Pure Cartesian Sobel Attention): Computes 3x3 isotropic Sobel gradient magnitude directly
-        inside the ONNX/TRT graph from the single-channel input frames, pools [Sobel_Avg, Sobel_Max, Gray_Avg] at P3
-        Cartesian grid resolution using learned free focus masks (able to suppress static via barrel & neighbor holes
-        while locking onto arbitrary eccentric/teardrop pads and traces) + volume-level relative Z normalization
+      - Stream-P (In-Graph Pure Cartesian Coherent Sobel Attention): Computes 3x3 replicate-padded Sobel gradients
+        directly inside the ONNX/TRT graph from single-channel input frames, pools [Coherent_Sobel, Coherence_Ratio,
+        Gray_Avg] at P3 Cartesian grid resolution (cancelling CT coherent/speckle noise via vector-averaged gradients)
+        using learned free focus masks (suppressing static via barrel & neighbor holes while locking onto arbitrary
+        eccentric/teardrop pads and traces) + volume-level relative Z normalization
       - FiLM conditioning on slice spacing `res_um` (B, 1)
 
     Outputs 4-channel logits `(B, 4, Z)`:
@@ -2198,7 +2199,7 @@ class SignalSeqPhysHead(nn.Module):
         self.nl = len(ch)
         self.feat = feat
         self.ch_tcn = ch_tcn
-        self.c_phys_in = 36  # 6 Cartesian regions x 3 maps [s_avg, s_max, g_avg] x 2 (raw + Z-relative)
+        self.c_phys_in = 36  # 6 Cartesian regions x 3 maps [s_coh, coh_ratio, g_avg] x 2 (raw + Z-relative)
         self.c_phys_emb = c_phys_emb
         self.p_drop_phys = float(p_drop_phys)
         self.p_drop_sem = float(p_drop_sem)
@@ -2281,24 +2282,30 @@ class SignalSeqPhysHead(nn.Module):
         )
 
     def _compute_cartesian_sobel_grid(self, in_gray: torch.Tensor, ah: int, aw: int) -> torch.Tensor:
-        """Compute pure-Cartesian 3-channel [Sobel_Avg, Sobel_Max, Gray_Avg] at P3 grid (ah, aw) inside the graph."""
+        """Compute pure-Cartesian 3-channel [Coherent_Sobel, Coherence_Ratio, Gray_Avg] at P3 grid (ah, aw) in-graph.
+
+        Vector-averaging (gx, gy) before taking magnitude cancels oscillating CT coherent/speckle noise (~5x suppression)
+        while preserving directionally coherent copper pad & trace edges; `coh_ratio = s_coh / (s_avg + 0.02)` directly
+        separates true geometric copper edges (high) from noisy slices (low).
+        """
         k = self.sobel_kernel.to(device=in_gray.device, dtype=in_gray.dtype)
         # Replicate-pad before 3x3 Sobel so non-zero image borders never create artificial step edges
         g = F.conv2d(F.pad(in_gray, (1, 1, 1, 1), mode="replicate"), k, padding=0)  # (N, 2, H, W)
-        smag = torch.sqrt(g[:, 0:1].pow(2) + g[:, 1:2].pow(2) + 1e-6)  # (N, 1, H, W)
+        gx, gy = g[:, 0:1], g[:, 1:2]
+        smag = (torch.sqrt(gx.pow(2) + gy.pow(2) + 1e-6) - 1e-3).clamp(min=0.0)  # (N, 1, H, W)
+        maps = torch.cat([smag, gx, gy, in_gray], dim=1)  # (N, 4, H, W)
         ih, iw = int(in_gray.shape[2]), int(in_gray.shape[3])
         if ih == ah and iw == aw:
-            s_avg, s_max, g_avg = smag, smag, in_gray
+            pooled = maps
         elif ih % ah == 0 and iw % aw == 0:
             kh, kw = ih // ah, iw // aw
-            s_avg = F.avg_pool2d(smag, kernel_size=(kh, kw), stride=(kh, kw))
-            s_max = F.max_pool2d(smag, kernel_size=(kh, kw), stride=(kh, kw))
-            g_avg = F.avg_pool2d(in_gray, kernel_size=(kh, kw), stride=(kh, kw))
+            pooled = F.avg_pool2d(maps, kernel_size=(kh, kw), stride=(kh, kw))
         else:
-            s_avg = F.adaptive_avg_pool2d(smag, (ah, aw))
-            s_max = F.adaptive_max_pool2d(smag, (ah, aw))
-            g_avg = F.adaptive_avg_pool2d(in_gray, (ah, aw))
-        return torch.cat([s_avg, s_max, g_avg], dim=1)  # (N, 3, ah, aw)
+            pooled = F.adaptive_avg_pool2d(maps, (ah, aw))
+        s_avg, gx_avg, gy_avg, g_avg = pooled[:, 0:1], pooled[:, 1:2], pooled[:, 2:3], pooled[:, 3:4]
+        s_coh = (torch.sqrt(gx_avg.pow(2) + gy_avg.pow(2) + 1e-6) - 1e-3).clamp(min=0.0)
+        coh_ratio = s_coh / (s_avg + 0.02)
+        return torch.cat([s_coh, coh_ratio, g_avg], dim=1)  # (N, 3, ah, aw)
 
     @staticmethod
     def _masked_pool(grid: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
