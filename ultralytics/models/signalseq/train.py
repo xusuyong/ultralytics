@@ -208,7 +208,7 @@ class SignalSeqTrainer(BaseTrainer):
         nb = self.device.type not in {"cpu", "mps"}
         out = dict(batch)
         img = batch["img"].to(self.device, non_blocking=nb).float()
-        for k in ("res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
+        for k in ("res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "lowq_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
             if k in batch:
                 out[k] = batch[k].to(self.device, non_blocking=nb).float()
         bsz = img.shape[0]

@@ -699,3 +699,62 @@ class TestSignalSeqPhysNet:
             vol2, 10, 14, via_r=6.0, res_um=6.0, xy_scale=(0.5, 1.0)
         )
         assert pt_aniso["applied"] and abs(pt_aniso["z_refined"] - 12.0) < 1e-6
+
+    def test_phys_multires_loss_scale_lowq_mask_and_decode(self):
+        """Verify physical-um offset loss invariance across 2um/6um, strict lowq_mask isolation, and wide-window decode."""
+        from ultralytics.models.signalseq.dataset import seq_phys_collate_fn
+        from ultralytics.models.signalseq.loss import SignalSeqPhysLoss
+        from ultralytics.models.signalseq.postproc import decode_phys_layers
+
+        crit = SignalSeqPhysLoss()
+
+        def _make_batch(res_um: float, err_slices: float):
+            sample = {
+                "x": torch.zeros(40, 16, 16),
+                "res_um": res_um,
+                "layers": [(10, 30)],  # thick copper layer wider than +-24um at 6um
+                "rois": [None],
+                "phys_targets": [{"applied": True, "z_refined": 20.0, "phys_first": 16, "phys_last": 24, "quality_q": 0.9}],
+                "d": 40,
+                "raw": "synth.raw",
+            }
+            b = seq_phys_collate_fn([sample])
+            # High-q thick layer must have zero lowq_mask even on outer tail slices outside +-vote_r
+            assert float(b["lowq_mask"].sum().item()) == 0.0
+            logits = torch.zeros(1, 4, 40)
+            logits[0, 1, 20] = 4.0
+            logits[0, 2] = b["off_t"][0] + err_slices
+            _, parts = crit(logits, b)
+            return float(parts["off_loss"].item())
+
+        # Identical 6um physical error: 1 slice @ 6um vs 3 slices @ 2um must yield identical off_loss
+        l_6um = _make_batch(6.0, 1.0)
+        l_2um = _make_batch(2.0, 3.0)
+        assert abs(l_6um - l_2um) < 1e-5, f"Multi-res physical-um loss mismatch: 6um={l_6um}, 2um={l_2um}"
+
+        # Low-q layer must populate lowq_mask exclusively on its span [a, b]
+        lowq_sample = {
+            "x": torch.zeros(30, 16, 16),
+            "res_um": 6.0,
+            "layers": [(8, 16)],
+            "rois": [None],
+            "phys_targets": [{"applied": False, "z_refined": 12.0, "phys_first": 8, "phys_last": 16, "quality_q": 0.0}],
+            "d": 30,
+            "raw": "lowq.raw",
+        }
+        blq = seq_phys_collate_fn([lowq_sample])
+        assert float(blq["off_mask"].sum().item()) == 0.0
+        assert float(blq["lowq_mask"][0, 8:17].sum().item()) == 9.0
+        assert float(blq["lowq_mask"].sum().item()) == 9.0
+
+        # Multi-res wide-window linear voting decode (2um, 6um, 12um) with jittered discrete peak
+        for res_um in (2.0, 6.0, 12.0):
+            z_len = 60
+            m_p = np.zeros(z_len, dtype=np.float32)
+            m_p[20:40] = 0.9
+            h_p = np.exp(-0.5 * ((np.arange(z_len) - 29.0) / 2.5) ** 2).astype(np.float32)
+            true_c = 30.35
+            off_r = (true_c - np.arange(z_len)).astype(np.float32)
+            hw_r = np.zeros(z_len, dtype=np.float32)
+            layers = decode_phys_layers(m_p, h_p, off_r, hw_r, res_um=res_um)
+            assert len(layers) == 1 and abs(layers[0]["center"] - true_c) < 1e-3

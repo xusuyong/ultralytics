@@ -1080,6 +1080,7 @@ def seq_phys_collate_fn(batch: list[dict]) -> dict:
     heat_t = torch.zeros(b, lmax)
     off_t = torch.zeros(b, lmax)
     off_mask = torch.zeros(b, lmax)
+    lowq_mask = torch.zeros(b, lmax)
     hw_t = torch.zeros(b, lmax)
     hw_mask = torch.zeros(b, lmax)
     roi_mask = torch.zeros(b, lmax, hf, wf)
@@ -1102,31 +1103,44 @@ def seq_phys_collate_fn(batch: list[dict]) -> dict:
         if has_roi:
             roi_valid[k, :n] = 1.0
 
-        # Physical-unit Gaussian widths: high-q = 4.8 um (0.8 slice @ 6um), low-q = 13.2 um (2.2 slice @ 6um)
-        sigma_hi = max(0.8, 4.8 / max(0.5, r_um))
-        sigma_lo = max(2.2, 13.2 / max(0.5, r_um))
-        ign_pad = max(2, int(round(12.0 / max(0.5, r_um))))
+        # Physical-unit Gaussian widths & wide-window linear offset voting radius:
+        # high-q = 4.8 um (0.8 slice @ 6um), low-q = 13.2 um (2.2 slice @ 6um), vote_r = 24 um (4 slices @ 6um)
+        eff_res = max(0.5, r_um)
+        sigma_hi = max(0.8, 4.8 / eff_res)
+        sigma_lo = max(2.2, 13.2 / eff_res)
+        ign_pad = max(2, int(round(12.0 / eff_res)))
+        vote_r = max(2, int(round(24.0 / eff_res)))
+        vote_clamp = float(vote_r) + 0.5
+
+        layer_centers = [
+            float(pt["z_refined"]) if (pt and pt.get("applied", False)) else 0.5 * (a + bb)
+            for (a, bb), pt in zip(layers, pts)
+        ]
 
         phys_centers = []
-        for (a, bb), r, pt in zip(layers, rois, pts):
+        for li, ((a, bb), r, pt) in enumerate(zip(layers, rois, pts)):
             mask_t[k, a : bb + 1] = 1.0
             high_q = bool(pt and pt.get("applied", False))
+            c = layer_centers[li]
             if high_q:
-                c = float(pt["z_refined"])
                 sig = sigma_hi
                 phys_centers.append(c)
                 c_int = int(round(c))
-                for z in range(max(0, c_int - 1), min(n, c_int + 2)):
-                    off_t[k, z] = float(np.clip(c - z, -1.5, 1.5))
+                lo_b = int(np.floor(0.5 * (layer_centers[li - 1] + c))) + 1 if li > 0 else 0
+                hi_b = int(np.floor(0.5 * (c + layer_centers[li + 1]))) if li + 1 < len(layers) else (n - 1)
+                lo_off = max(lo_b, c_int - vote_r)
+                hi_off = min(hi_b, c_int + vote_r)
+                for z in range(lo_off, hi_off + 1):
+                    off_t[k, z] = float(np.clip(c - z, -vote_clamp, vote_clamp))
                     off_mask[k, z] = 1.0
                 hw_val = max(1.0, 0.5 * float(pt["phys_last"] - pt["phys_first"]))
                 for z in range(max(0, c_int - 2), min(n, c_int + 3)):
                     hw_t[k, z] = hw_val
                     hw_mask[k, z] = 1.0
             else:
-                c = 0.5 * (a + bb)
                 sig = sigma_lo
                 phys_centers.append(None)
+                lowq_mask[k, a : bb + 1] = 1.0
                 # Down-weight noisy human boundary bands [a-ign, a+ign] and [b-ign, b+ign]
                 mask_w[k, max(0, a - ign_pad) : min(n, a + ign_pad + 1)] = 0.3
                 mask_w[k, max(0, bb - ign_pad) : min(n, bb + ign_pad + 1)] = 0.3
@@ -1156,6 +1170,7 @@ def seq_phys_collate_fn(batch: list[dict]) -> dict:
         "heat": heat_t,
         "off_t": off_t,
         "off_mask": off_mask,
+        "lowq_mask": lowq_mask,
         "hw_t": hw_t,
         "hw_mask": hw_mask,
         "roi_mask": roi_mask,

@@ -47,8 +47,21 @@ class SignalSeqMetrics:
 
     @property
     def fitness(self) -> float:
-        """Return primary fitness score (F1 of layers localized within 1 slice)."""
-        return float(self.results.get("metrics/score", 0.0))
+        """Return primary fitness score (W1-F1 for v1; physical-um MAE-weighted score for PhysNet)."""
+        score = float(self.results.get("metrics/score", 0.0))
+        mae_um = self.results.get("metrics/mae_phys_um")
+        mae_p = self.results.get("metrics/mae_phys")
+        if mae_um is not None and np.isfinite(mae_um):
+            p = float(self.results.get("metrics/precision", 0.0))
+            r = float(self.results.get("metrics/recall", 0.0))
+            f1_det = (2.0 * p * r / (p + r)) if (p + r) > 0.0 else 0.0
+            return 0.6 * score + 0.4 * f1_det * float(np.exp(-float(mae_um) / 9.0))
+        if mae_p is not None and np.isfinite(mae_p):
+            p = float(self.results.get("metrics/precision", 0.0))
+            r = float(self.results.get("metrics/recall", 0.0))
+            f1_det = (2.0 * p * r / (p + r)) if (p + r) > 0.0 else 0.0
+            return 0.6 * score + 0.4 * f1_det * float(np.exp(-float(mae_p) / 1.5))
+        return score
 
 
 def resolve_signalseq_data(data_src: str | Path | dict[str, Any]) -> dict[str, Any]:
@@ -300,6 +313,7 @@ class SignalSeqPhysValidator(SignalSeqValidator):
         super().__init__(dataloader, save_dir, args, _callbacks)
         self.phys_target_domain = str(phys_target_domain or "input")
         self._phys_errs: list[float] = []
+        self._phys_errs_um: list[float] = []
         self._human_errs: list[float] = []
         self._n_tp1_eval = 0
 
@@ -320,16 +334,17 @@ class SignalSeqPhysValidator(SignalSeqValidator):
         """Reset per-epoch accumulators."""
         super().init_metrics(model)
         self._phys_errs = []
+        self._phys_errs_um = []
         self._human_errs = []
         self._n_tp1_eval = 0
-        self.metrics.results.update({"metrics/within1_phys": 0.0, "metrics/mae_phys": 0.0})
+        self.metrics.results.update({"metrics/within1_phys": 0.0, "metrics/mae_phys": 0.0, "metrics/mae_phys_um": 0.0})
 
     def preprocess(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Move validation tensors to device and bind res_um to head for BaseValidator forward."""
         nb = self.device.type not in {"cpu", "mps"}
         out = dict(batch)
         out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
-        for k in ("res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
+        for k in ("res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "lowq_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
             if k in batch:
                 out[k] = batch[k].to(self.device, non_blocking=nb).float()
         if self._model_ref is not None and hasattr(self._model_ref, "model"):
@@ -367,7 +382,9 @@ class SignalSeqPhysValidator(SignalSeqValidator):
             for pi, gi, pe in pairs:
                 self._human_errs.append(float(pred_cs[pi] - gt_h[gi]))
                 if gt_p[gi] is not None:
-                    self._phys_errs.append(float(pred_cs[pi] - gt_p[gi]))
+                    err_p = float(pred_cs[pi] - gt_p[gi])
+                    self._phys_errs.append(err_p)
+                    self._phys_errs_um.append(err_p * r_um)
                 if abs(pe) <= 1.0:
                     tp1_eval += 1
 
@@ -405,11 +422,13 @@ class SignalSeqPhysValidator(SignalSeqValidator):
         """Compute summary metrics including both physical-truth MAE/Within1 and human-label Within1."""
         ae_eval = np.abs(self._errs) if self._errs else np.zeros(1)
         ae_phys = np.abs(self._phys_errs) if self._phys_errs else np.zeros(1)
+        ae_phys_um = np.abs(self._phys_errs_um) if self._phys_errs_um else np.zeros(1)
         ae_hum = np.abs(self._human_errs) if self._human_errs else np.zeros(1)
         recall = (len(self._errs) / self._n_gt) if self._n_gt else 0.0
         precision = (len(self._errs) / self._n_pred) if self._n_pred else 0.0
         within1_phys = float((ae_phys <= 1.0).mean()) if self._phys_errs else 0.0
         mae_phys = float(ae_phys.mean()) if self._phys_errs else float("nan")
+        mae_phys_um = float(ae_phys_um.mean()) if self._phys_errs_um else float("nan")
         within1_hum = float((ae_hum <= 1.0).mean()) if self._human_errs else 0.0
         all_ok = self._vol_ok / max(self._n_vol, 1)
         score = 2.0 * self._n_tp1 / max(self._n_gt + self._n_pred, 1)
@@ -420,6 +439,7 @@ class SignalSeqPhysValidator(SignalSeqValidator):
             "metrics/within1": float((ae_eval <= 1.0).mean()) if self._errs else 0.0,
             "metrics/within1_phys": within1_phys,
             "metrics/mae_phys": mae_phys,
+            "metrics/mae_phys_um": mae_phys_um,
             "metrics/within1_human": within1_hum,
             "metrics/all_layers_ok": all_ok,
             "metrics/score": score,

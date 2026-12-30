@@ -115,7 +115,7 @@ class SignalSeqPhysLoss(nn.Module):
     def __init__(
         self,
         roi_weight: float = 0.3,
-        off_weight: float = 1.5,
+        off_weight: float = 0.15,
         hw_weight: float = 0.15,
         aux_weight: float = 0.25,
     ) -> None:
@@ -159,16 +159,72 @@ class SignalSeqPhysLoss(nn.Module):
         wc = (1.0 + 9.0 * heat_t) * valid
         l_center = (bce_c * wc).sum() / wc.sum().clamp(min=1.0)
 
-        # 3. Sub-slice offset regression (1.5 * tanh in [-1.5, 1.5], only on high-q physics layers)
+        # 3. Physical-unit-scaled linear wide-window voting offset regression + detached E2E center + low-q zero anchor
         off_t = batch.get("off_t")
         off_mask = batch.get("off_mask")
+        res_um_t = batch.get("res_um")
+        if res_um_t is not None:
+            scale_6um = res_um_t.to(device=logits.device, dtype=logits.dtype).reshape(-1, 1).clamp(min=0.5) / 6.0
+        else:
+            scale_6um = logits.new_ones((logits.shape[0], 1))
+
         l_off = logits.new_zeros(())
         if off_t is not None and off_mask is not None:
             om = off_mask * valid
             denom = om.sum()
             if denom > 0:
-                off_pred = 1.5 * torch.tanh(off_raw)
-                l_off = (F.smooth_l1_loss(off_pred, off_t, beta=0.25, reduction="none") * om).sum() / denom.clamp(min=1.0)
+                # Normalize slice errors by (res_um / 6.0) so 2um/4um/6um/10um mixed training shares identical physical um scale
+                l_off_slice = (
+                    F.smooth_l1_loss(off_raw * scale_6um, off_t * scale_6um, beta=0.25, reduction="none") * om
+                ).sum() / denom.clamp(min=1.0)
+                l_off_e2e = logits.new_zeros(())
+                n_e2e = 0
+                metas = batch.get("meta")
+                if metas is not None:
+                    h_prob = torch.sigmoid(c_logit)
+                    for k, meta in enumerate(metas):
+                        phys_cs = meta.get("phys_centers") or []
+                        layers_k = meta.get("layers") or []
+                        if not phys_cs:
+                            continue
+                        n_k = int(valid[k].sum().item())
+                        r_um = max(0.5, float(meta.get("res_um", 6.0)))
+                        s_k = r_um / 6.0
+                        vote_r = max(2, int(round(24.0 / r_um)))
+                        all_cs = [
+                            float(pc) if pc is not None else 0.5 * (layers_k[li][0] + layers_k[li][1])
+                            for li, pc in enumerate(phys_cs)
+                        ]
+                        for li, pc in enumerate(phys_cs):
+                            if pc is None:
+                                continue
+                            c_val = float(pc)
+                            c_int = int(round(c_val))
+                            lo_b = int((all_cs[li - 1] + c_val) // 2) + 1 if li > 0 else 0
+                            hi_b = int((c_val + all_cs[li + 1]) // 2) if li + 1 < len(all_cs) else (n_k - 1)
+                            lo = max(lo_b, c_int - vote_r)
+                            hi = min(hi_b, c_int + vote_r)
+                            if hi < lo:
+                                continue
+                            zs = torch.arange(lo, hi + 1, device=logits.device, dtype=logits.dtype)
+                            # Detach heat weights so E2E offset loss never pushes heat into bimodal twin peaks
+                            w_v = h_prob[k, lo : hi + 1].detach().clamp(min=1e-4)
+                            c_hat = (w_v * (zs + off_raw[k, lo : hi + 1])).sum() / w_v.sum()
+                            l_off_e2e = l_off_e2e + F.smooth_l1_loss(
+                                c_hat * s_k, logits.new_tensor(c_val * s_k), beta=0.25
+                            )
+                            n_e2e += 1
+                if n_e2e > 0:
+                    l_off = 0.5 * l_off_slice + 0.5 * (l_off_e2e / float(n_e2e))
+                else:
+                    l_off = l_off_slice
+            # Gentle physical-unit zero anchor strictly on low-q layers (never touching thick high-q layer outer tails)
+            lowq_mask = batch.get("lowq_mask")
+            if lowq_mask is not None:
+                lq_m = lowq_mask * valid
+                denom_lq = lq_m.sum()
+                if denom_lq > 0:
+                    l_off = l_off + 0.05 * ((off_raw * scale_6um).pow(2) * lq_m).sum() / denom_lq.clamp(min=1.0)
 
         # 4. Physical half-width regression (softplus > 0, only on high-q physics layers)
         hw_t = batch.get("hw_t")

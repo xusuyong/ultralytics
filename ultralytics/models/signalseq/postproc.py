@@ -95,16 +95,19 @@ def decode_phys_layers(
     thr_peak: float = 0.3,
     res_um: float = 6.0,
     nms_um: float = 12.0,
+    vote_radius_um: float = 24.0,
 ) -> list[dict]:
-    """Decode SignalSeqPhysNet 4-channel outputs into sub-slice signal layers with physical-unit NMS."""
+    """Decode SignalSeqPhysNet 4-channel outputs with physical-unit NMS and wide-window linear center voting."""
     m = np.asarray(mask_prob, dtype=np.float64)
     h = np.asarray(heat_prob, dtype=np.float64)
     z = len(h)
     eff_res = max(0.5, float(res_um))
     nms = max(2, int(round(nms_um / eff_res)))
+    vote_r = max(2, int(round(vote_radius_um / eff_res)))
+    clamp_lim = float(vote_r) + 2.0
     peaks = _find_peaks(h, thr_peak, nms)
 
-    off = (1.5 * np.tanh(np.asarray(off_raw, dtype=np.float64))) if off_raw is not None else None
+    off = np.clip(np.asarray(off_raw, dtype=np.float64), -clamp_lim, clamp_lim) if off_raw is not None else None
     hw = np.log1p(np.exp(np.clip(np.asarray(hw_raw, dtype=np.float64), -20.0, 20.0))) if hw_raw is not None else None
 
     layers: list[dict] = []
@@ -121,8 +124,8 @@ def decode_phys_layers(
             b += 1
 
         if off is not None:
-            # Heat-weighted sub-slice center from (z + offset(z)) in p ± 1 neighborhood
-            lo, hi = max(0, p - 1), min(z - 1, p + 1)
+            # Wide-window heat-weighted center voting: each slice votes for (z + clamped linear offset(z))
+            lo, hi = max(lo_b, p - vote_r), min(hi_b, p + vote_r)
             idx = np.arange(lo, hi + 1, dtype=np.float64)
             w = np.maximum(h[lo : hi + 1], 1e-6)
             center = float((w * (idx + off[lo : hi + 1])).sum() / w.sum())

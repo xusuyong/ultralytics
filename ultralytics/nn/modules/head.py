@@ -2105,7 +2105,16 @@ class SignalSeqHead(nn.Module):
         self.inp = nn.Conv1d(feat, ch_tcn, 1)
         self.blocks = nn.ModuleList([ResTCNBlock(ch_tcn, int(d)) for d in dilations])
         self.ctx_fc = nn.Linear(ch_tcn, ch_tcn)
-        self.out = nn.Conv1d(ch_tcn, nc, 1)
+        # Normalize TCN residual features before prediction heads to prevent feature-norm blowup
+        self.out_norm = ChanNorm1d(ch_tcn)
+        self.out = nn.Conv1d(ch_tcn, min(2, nc), 1)
+        # Decoupled zero-initialized regression head for [offset, half_width] (starts at 0 offset, no tanh saturation)
+        if nc > 2:
+            self.reg_out = nn.Conv1d(ch_tcn, nc - 2, 1)
+            nn.init.zeros_(self.reg_out.weight)
+            nn.init.zeros_(self.reg_out.bias)
+        else:
+            self.reg_out = None
 
     def forward(self, x: list[torch.Tensor] | torch.Tensor) -> torch.Tensor:
         """Pool 2D slice features with learned spatial attention and run 1D TCN along Z to produce (B, nc, Z) logits."""
@@ -2173,7 +2182,7 @@ class SignalSeqPhysHead(nn.Module):
     Outputs 4-channel logits `(B, 4, Z)`:
       - ch0: mask logit
       - ch1: center heatmap logit
-      - ch2: sub-slice center offset raw (decoded via `1.5 * tanh(ch2)`)
+      - ch2: linear sub-slice center offset raw (wide-window voting `z + clamp(ch2, -(R+0.5), R+0.5)`)
       - ch3: layer half-width raw (decoded via `softplus(ch3)`)
     """
 
@@ -2265,7 +2274,16 @@ class SignalSeqPhysHead(nn.Module):
 
         self.blocks = nn.ModuleList([ResTCNBlock(ch_tcn, int(d)) for d in dilations])
         self.ctx_fc = nn.Linear(ch_tcn, ch_tcn)
-        self.out = nn.Conv1d(ch_tcn, nc, 1)
+        # Normalize TCN residual features before prediction heads to prevent feature-norm blowup
+        self.out_norm = ChanNorm1d(ch_tcn)
+        self.out = nn.Conv1d(ch_tcn, min(2, nc), 1)
+        # Decoupled zero-initialized regression head for [offset, half_width] (starts at 0 offset, no tanh saturation)
+        if nc > 2:
+            self.reg_out = nn.Conv1d(ch_tcn, nc - 2, 1)
+            nn.init.zeros_(self.reg_out.weight)
+            nn.init.zeros_(self.reg_out.bias)
+        else:
+            self.reg_out = None
 
         # Single-stream auxiliary heads (training-only regularizers; bypassed when self.export=True)
         self.aux_s_head = nn.Sequential(
@@ -2428,11 +2446,16 @@ class SignalSeqPhysHead(nn.Module):
                 hid = blk(hid) * v
             ctx = (hid * v).sum(2) / v.sum(2).clamp(min=1.0)
             hid = (hid + self.ctx_fc(ctx).unsqueeze(-1)) * v
+            hid_n = self.out_norm(hid) * v
         else:
             hid = self.inp(fused) * (1.0 + gamma) + beta
             for blk in self.blocks:
                 hid = blk(hid)
             ctx = hid.mean(2)
             hid = hid + self.ctx_fc(ctx).unsqueeze(-1)
-        return self.out(hid)
+            hid_n = self.out_norm(hid)
+        cls_logits = self.out(hid_n)
+        if self.reg_out is not None:
+            return torch.cat([cls_logits, self.reg_out(hid_n)], dim=1)
+        return cls_logits
 
