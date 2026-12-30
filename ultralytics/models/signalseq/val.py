@@ -294,12 +294,10 @@ class SignalSeqPhysValidator(SignalSeqValidator):
         save_dir=None,
         args=None,
         _callbacks: dict | None = None,
-        phys_label_dir: str | Path | None = None,
         phys_target_domain: str = "input",
     ) -> None:
         """Initialize SignalSeqPhysValidator."""
         super().__init__(dataloader, save_dir, args, _callbacks)
-        self.phys_label_dir = phys_label_dir
         self.phys_target_domain = str(phys_target_domain or "input")
         self._phys_errs: list[float] = []
         self._human_errs: list[float] = []
@@ -456,7 +454,6 @@ class SignalSeqPhysValidator(SignalSeqValidator):
             img_path,
             train=False,
             imgsz=int(self.args.imgsz),
-            phys_label_dir=self.phys_label_dir,
             phys_target_domain=self.phys_target_domain,
         )
 

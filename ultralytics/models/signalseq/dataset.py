@@ -490,25 +490,8 @@ def parse_resolution_um(path: str | Path, default: float = 6.0) -> float:
     return float(m.group(1)) if m else float(default)
 
 
-def _load_phys_sidecar(raw_path: Path, phys_dir: Path | None, split_name: str) -> dict | None:
-    """Load optional P0 `*.phys.json` sidecar for heteroscedastic physics supervision."""
-    candidates = []
-    if phys_dir is not None:
-        candidates.append(phys_dir / split_name / f"{raw_path.stem}.phys.json")
-        candidates.append(phys_dir / f"{raw_path.stem}.phys.json")
-    candidates.append(raw2label_path(raw_path).with_suffix(".phys.json"))
-    candidates.append(raw_path.with_suffix(".phys.json"))
-    for p in candidates:
-        if p.is_file():
-            try:
-                return json.loads(p.read_text(encoding="utf-8"))
-            except Exception:
-                return None
-    return None
-
-
 def _estimate_via_radius_from_vol(vol: np.ndarray) -> float:
-    """Estimate copper via outer wall radius (px) from median slices when no baiquan/.phys.json prior exists."""
+    """Estimate copper via outer wall radius (px) directly from median CT volume slices."""
     d, h, w = vol.shape
     cx, cy = 0.5 * w, 0.5 * h
     z_idxs = np.linspace(max(0, int(0.2 * d)), min(d - 1, int(0.8 * d)), num=min(9, d), dtype=int)
@@ -542,43 +525,9 @@ def _estimate_via_radius_from_vol(vol: np.ndarray) -> float:
     return float(outer_r)
 
 
-def _compute_physical_peak_target(
-    vol: np.ndarray,
-    zf: int,
-    zl: int,
-    via_r: float,
-    res_um: float = 6.0,
-    sig_r: float = 0.0,
-    max_shift_um: float = 40.0,
-) -> dict:
-    """Compute C++-aligned XY Sobel physical focus peak target for a single layer [zf, zl] on the fly."""
-    d, h, w = vol.shape
-    z_ref = 0.5 * (zf + zl)
-    out = {
-        "applied": False,
-        "z_refined": float(z_ref),
-        "phys_first": int(zf),
-        "phys_last": int(zl),
-        "quality_q": 0.0,
-    }
-    if not math.isfinite(via_r) or via_r <= 2.0 or w < 16 or h < 16:
-        return out
-    i0 = max(0, int(zf))
-    i1 = min(d - 1, int(zl))
-    n = i1 - i0 + 1
-    if n < 3:
-        return out
-
-    cx_f, cy_f = 0.5 * w, 0.5 * h
-    half_dim = 0.5 * min(w, h)
-    r_in = max(via_r + 2.5, 1.25 * via_r)
-    r_out_via = 2.25 * via_r
-    r_out_sig = min(1.15 * sig_r + 3.0, 3.8 * via_r) if (math.isfinite(sig_r) and sig_r > 0.0) else 0.0
-    r_out = min(max(r_out_via, r_out_sig), half_dim - 2.0)
-    if r_out < r_in + 2.0:
-        return out
-
-    i_mid = i0 + (i1 - i0) // 2
+def _detect_valid_bbox(vol: np.ndarray, i0: int, i_mid: int, i1: int) -> tuple[int, int, int, int]:
+    """Detect 128-padded border on reference slices and return Sobel-safe (x_lo, x_hi, y_lo, y_hi)."""
+    h, w = vol.shape[1], vol.shape[2]
     refs = np.stack([vol[i0], vol[i_mid], vol[i1]], axis=0)
     col_128 = np.all(refs == 128, axis=(0, 1))
     row_128 = np.all(refs == 128, axis=(0, 2))
@@ -601,19 +550,122 @@ def _compute_physical_peak_target(
     x_hi = min(w - 2, x_hi - (1 if trim_r else 0))
     y_lo = max(1, y_lo + (1 if trim_t else 0))
     y_hi = min(h - 2, y_hi - (1 if trim_b else 0))
+    return x_lo, x_hi, y_lo, y_hi
+
+
+def _scale_valid_bbox(
+    bbox: tuple[int, int, int, int], src_w: int, src_h: int, dst_size: int
+) -> tuple[int, int, int, int]:
+    """Map a raw-domain valid bbox into square preprocessed input domain, keeping a 1px Sobel margin.
+
+    Uses the exact OpenCV INTER_LINEAR inverse mapping src_x = (dst_x + 0.5) / sx - 0.5 so that the
+    3x3 Sobel neighborhood at ix_lo/ix_hi (ix-1 / ix+1) stays strictly inside the non-padding raw pixels
+    even when downsampling.
+    """
+    x_lo, x_hi, y_lo, y_hi = bbox
+    sx = float(dst_size) / max(1.0, float(src_w))
+    sy = float(dst_size) / max(1.0, float(src_h))
+
+    ix_lo = int(math.ceil((x_lo - 0.5) * sx + 0.5)) if x_lo > 1 else 1
+    ix_hi = int(math.floor((x_hi + 1.5) * sx - 1.5)) if x_hi < src_w - 2 else dst_size - 2
+    iy_lo = int(math.ceil((y_lo - 0.5) * sy + 0.5)) if y_lo > 1 else 1
+    iy_hi = int(math.floor((y_hi + 1.5) * sy - 1.5)) if y_hi < src_h - 2 else dst_size - 2
+
+    ix_lo = max(1, min(dst_size - 1, ix_lo))
+    ix_hi = max(ix_lo, min(dst_size - 2, ix_hi))
+    iy_lo = max(1, min(dst_size - 1, iy_lo))
+    iy_hi = max(iy_lo, min(dst_size - 2, iy_hi))
+    return ix_lo, ix_hi, iy_lo, iy_hi
+
+
+def _compute_physical_peak_target(
+    vol: np.ndarray,
+    zf: int,
+    zl: int,
+    via_r: float,
+    res_um: float = 6.0,
+    sig_r: float = 0.0,
+    max_shift_um: float = 40.0,
+    valid_bbox: tuple[int, int, int, int] | None = None,
+    xy_scale: tuple[float, float] = (1.0, 1.0),
+) -> dict:
+    """Compute C++-aligned XY Sobel physical focus peak target for a single layer [zf, zl] on the fly.
+
+    Args:
+        vol: uint8 raw volume or float normalized model-input volume (D, H, W).
+        valid_bbox: optional Sobel-safe (x_lo, x_hi, y_lo, y_hi) in vol coordinates. When supplied,
+            skips 128-padding auto-detection (needed for normalized input domain where 128 is lost).
+        xy_scale: (sx, sy) raw-pixel to vol-pixel scale, preserving ring geometry when a non-square
+            raw ROI is resized to square model input.
+    """
+    d, h, w = vol.shape
+    z_ref = 0.5 * (zf + zl)
+    out = {
+        "applied": False,
+        "z_refined": float(z_ref),
+        "phys_first": int(zf),
+        "phys_last": int(zl),
+        "quality_q": 0.0,
+    }
+    sx, sy = float(xy_scale[0]), float(xy_scale[1])
+    if not (math.isfinite(sx) and math.isfinite(sy) and sx > 0.0 and sy > 0.0):
+        sx = sy = 1.0
+    via_rx, via_ry = via_r * sx, via_r * sy
+    if (
+        not math.isfinite(via_rx)
+        or not math.isfinite(via_ry)
+        or via_rx <= 2.0
+        or via_ry <= 2.0
+        or w < 16
+        or h < 16
+    ):
+        return out
+    i0 = max(0, int(zf))
+    i1 = min(d - 1, int(zl))
+    n = i1 - i0 + 1
+    if n < 3:
+        return out
+
+    cx_f, cy_f = 0.5 * w, 0.5 * h
+    r_in_x = max(via_rx + 2.5 * sx, 1.25 * via_rx)
+    r_in_y = max(via_ry + 2.5 * sy, 1.25 * via_ry)
+    r_out_via_x, r_out_via_y = 2.25 * via_rx, 2.25 * via_ry
+    if math.isfinite(sig_r) and sig_r > 0.0:
+        sig_rx, sig_ry = sig_r * sx, sig_r * sy
+        r_out_sig_x = min(1.15 * sig_rx + 3.0 * sx, 3.8 * via_rx)
+        r_out_sig_y = min(1.15 * sig_ry + 3.0 * sy, 3.8 * via_ry)
+    else:
+        r_out_sig_x = r_out_sig_y = 0.0
+    r_out_x = min(max(r_out_via_x, r_out_sig_x), 0.5 * w - 2.0)
+    r_out_y = min(max(r_out_via_y, r_out_sig_y), 0.5 * h - 2.0)
+    if r_out_x < r_in_x + 2.0 * sx or r_out_y < r_in_y + 2.0 * sy:
+        return out
+
+    i_mid = i0 + (i1 - i0) // 2
+    if valid_bbox is None:
+        x_lo, x_hi, y_lo, y_hi = _detect_valid_bbox(vol, i0, i_mid, i1)
+    else:
+        x_lo, x_hi, y_lo, y_hi = (int(v) for v in valid_bbox)
+        x_lo = max(1, min(w - 1, x_lo))
+        x_hi = min(w - 2, x_hi)
+        y_lo = max(1, min(h - 1, y_lo))
+        y_hi = min(h - 2, y_hi)
     if x_lo > x_hi or y_lo > y_hi:
         return out
 
-    bx0 = max(x_lo, int(math.floor(cx_f - r_out)))
-    bx1 = min(x_hi, int(math.ceil(cx_f + r_out)))
-    by0 = max(y_lo, int(math.floor(cy_f - r_out)))
-    by1 = min(y_hi, int(math.ceil(cy_f + r_out)))
+    bx0 = max(x_lo, int(math.floor(cx_f - r_out_x)))
+    bx1 = min(x_hi, int(math.ceil(cx_f + r_out_x)))
+    by0 = max(y_lo, int(math.floor(cy_f - r_out_y)))
+    by1 = min(y_hi, int(math.ceil(cy_f + r_out_y)))
     if bx0 > bx1 or by0 > by1:
         return out
 
     yy, xx = np.mgrid[by0 : by1 + 1, bx0 : bx1 + 1]
-    r2 = (xx - cx_f) ** 2 + (yy - cy_f) ** 2
-    mask = (r2 >= r_in * r_in) & (r2 <= r_out * r_out)
+    dx = xx - cx_f
+    dy = yy - cy_f
+    in_ring = (dx / r_in_x) ** 2 + (dy / r_in_y) ** 2 >= 1.0
+    in_outer = (dx / r_out_x) ** 2 + (dy / r_out_y) ** 2 <= 1.0
+    mask = in_outer & in_ring
     if int(mask.sum()) < 32:
         return out
 
@@ -703,27 +755,9 @@ def _compute_physical_peak_target(
 
 
 def _estimate_via_radius_fallback(
-    raw_path: Path, w: int, h: int, rois: list[LayerRoi], phys_doc: dict | None, vol: np.ndarray | None = None
+    w: int, h: int, rois: list[LayerRoi], vol: np.ndarray | None = None
 ) -> float:
-    """Resolve via outer wall radius (px) for supervision-only Sobel peak target computation."""
-    if phys_doc and phys_doc.get("layers"):
-        vr = [float(l.get("via_radius_px", 0.0)) for l in phys_doc["layers"] if float(l.get("via_radius_px", 0.0)) > 2.0]
-        if vr:
-            return float(np.median(vr))
-    json_path = raw_path.with_suffix(".json")
-    if json_path.is_file():
-        try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
-            bq = []
-            for sh in data.get("shapes", []):
-                if str(sh.get("label", "")).lower() == "baiquan" and len(sh.get("points", [])) >= 2:
-                    xs = [float(p[0]) for p in sh["points"]]
-                    ys = [float(p[1]) for p in sh["points"]]
-                    bq.append(0.5 * max(max(xs) - min(xs), max(ys) - min(ys)))
-            if bq:
-                return float(np.median(bq))
-        except Exception:
-            pass
+    """Estimate via outer wall radius (px) purely from the CT volume (or .txt ROI fallback), never reading .json."""
     if vol is not None:
         vr_auto = _estimate_via_radius_from_vol(vol)
         if vr_auto > 3.0:
@@ -747,7 +781,6 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         max_len: int = DEFAULT_MAX_LEN,
         zflip_p: float = 0.5,
         imgsz: int = DEFAULT_IMGSZ,
-        phys_label_dir: str | Path | None = None,
         phys_target_domain: str = "input",
     ):
         """Initialize SignalSeqPhysDataset (zero external C++ binding or polar profile required).
@@ -763,7 +796,6 @@ class SignalSeqPhysDataset(SignalSeqDataset):
             raise ValueError(f"Unsupported phys_target_domain={phys_target_domain!r}; expected 'input' or 'fullres'")
         self.phys_target_domain = dom
         super().__init__(img_path=img_path, train=train, max_len=max_len, zflip_p=zflip_p, imgsz=imgsz)
-        self.phys_label_dir = Path(phys_label_dir) if phys_label_dir else None
         self.split_name = self.img_path.name
         self._init_phys_metadata()
 
@@ -779,7 +811,6 @@ class SignalSeqPhysDataset(SignalSeqDataset):
 
         new_entries: dict[str, dict] = {}
         cache_dirty = False
-        n_sidecar = 0
         n_cached = 0
         n_computed = 0
         n_applied = 0
@@ -800,9 +831,9 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                 and cached.get("mtime_ns") == st_raw.st_mtime_ns
             )
 
-            phys_doc = _load_phys_sidecar(rp, self.phys_label_dir, self.split_name)
-            source = "sidecar" if phys_doc is not None else ""
-            if phys_doc is None and file_match:
+            phys_doc = None
+            source = ""
+            if file_match:
                 cached_phys = cached.get("phys")
                 if (
                     isinstance(cached_phys, dict)
@@ -826,41 +857,66 @@ class SignalSeqPhysDataset(SignalSeqDataset):
             # 2) Physics focus targets (for heteroscedastic supervision only)
             if phys_doc is None:
                 rois = it.get("rois", [])
-                via_r = _estimate_via_radius_fallback(rp, w, h, rois, None, vol=vol)
+                via_r = _estimate_via_radius_fallback(w, h, rois, vol=vol)
                 if self.phys_target_domain == "input":
                     x_in = prepare_stack(vol, size=self.imgsz, lo=lo, hi=hi)
-                    vol_eval = np.clip(np.round(x_in * 255.0), 0, 255).astype(np.uint8)
-                    scale_xy = 0.5 * (float(self.imgsz) / max(1.0, float(w)) + float(self.imgsz) / max(1.0, float(h)))
-                    via_r_eval = via_r * scale_xy
+                    vol_eval = x_in.astype(np.float32, copy=False)
+                    sx = float(self.imgsz) / max(1.0, float(w))
+                    sy = float(self.imgsz) / max(1.0, float(h))
+                    xy_scale = (sx, sy)
+                    via_r_eval = via_r * 0.5 * (sx + sy)
                 else:
                     vol_eval = vol
-                    scale_xy = 1.0
+                    xy_scale = (1.0, 1.0)
                     via_r_eval = via_r
 
                 auto_layers = []
+                depth_eval = int(vol.shape[0])
                 for li, (zf, zl) in enumerate(it["layers"]):
                     sig_r = 0.0
                     if li < len(rois) and rois[li] is not None:
                         bf = rois[li][0]
                         sig_r = 0.5 * max((bf[2] - bf[0]) * w, (bf[3] - bf[1]) * h)
+                    valid_bbox = None
+                    if self.phys_target_domain == "input":
+                        # Detect 128-padding on raw volume before LUT normalization erases the literal 128 sentinel.
+                        i0 = max(0, min(depth_eval - 1, int(zf)))
+                        i1 = max(i0, min(depth_eval - 1, int(zl)))
+                        i_mid = i0 + (i1 - i0) // 2
+                        raw_box = _detect_valid_bbox(vol, i0, i_mid, i1)
+                        valid_bbox = _scale_valid_bbox(raw_box, w, h, self.imgsz)
                     pt = _compute_physical_peak_target(
-                        vol_eval, zf, zl, via_r=via_r_eval, res_um=res_um, sig_r=sig_r * scale_xy
+                        vol_eval,
+                        zf,
+                        zl,
+                        via_r=via_r,
+                        res_um=res_um,
+                        sig_r=sig_r,
+                        valid_bbox=valid_bbox,
+                        xy_scale=xy_scale,
                     )
-                    auto_layers.append({"layer_idx": li, "via_radius_px": round(via_r_eval, 2), "strict": pt})
-                phys_doc = {"domain": domain_key, "layers_key": sig_layers, "layers": auto_layers}
+                    layer_meta = {"layer_idx": li, "via_radius_px": round(via_r_eval, 2), "strict": pt}
+                    if valid_bbox is not None:
+                        layer_meta["valid_bbox"] = list(valid_bbox)
+                    auto_layers.append(layer_meta)
+                phys_doc = {
+                    "domain": domain_key,
+                    "layers_key": sig_layers,
+                    "xy_scale": [round(xy_scale[0], 6), round(xy_scale[1], 6)],
+                    "layers": auto_layers,
+                }
                 source = "computed"
                 cache_dirty = True
 
-            entry_out: dict = {"size": st_raw.st_size, "mtime_ns": st_raw.st_mtime_ns, "lo": lo, "hi": hi}
-            if source in ("cache", "computed"):
-                entry_out["phys"] = phys_doc
-            elif file_match and isinstance(cached.get("phys"), dict):
-                entry_out["phys"] = cached["phys"]
-            new_entries[key] = entry_out
+            new_entries[key] = {
+                "size": st_raw.st_size,
+                "mtime_ns": st_raw.st_mtime_ns,
+                "lo": lo,
+                "hi": hi,
+                "phys": phys_doc,
+            }
 
-            if source == "sidecar":
-                n_sidecar += 1
-            elif source == "cache":
+            if source == "cache":
                 n_cached += 1
             else:
                 n_computed += 1
@@ -902,7 +958,7 @@ class SignalSeqPhysDataset(SignalSeqDataset):
 
         print(
             f"[SignalSeqPhysDataset:{self.split_name}] domain={domain_key} | {len(self.items)} vols "
-            f"(sidecar={n_sidecar}, cache={n_cached}, auto_computed={n_computed}) | "
+            f"(cache={n_cached}, auto_computed={n_computed}) | "
             f"phys_peak applied={n_applied}/{n_layers_tot} layers -> {cache_path}"
         )
 

@@ -18,6 +18,8 @@ from ultralytics.models.signalseq import (
     match_layers,
 )
 from ultralytics.models.signalseq.dataset import (
+    _compute_physical_peak_target,
+    _scale_valid_bbox,
     load_raw_volume,
     normalize_volume,
     parse_txt_label,
@@ -608,3 +610,87 @@ class TestSignalSeqPhysNet:
         assert ds_full.phys_target_domain == "fullres"
         doc2 = json.loads(cache_p.read_text(encoding="utf-8"))
         assert next(iter(doc2["entries"].values()))["phys"]["domain"] == "fullres"
+
+    def test_phys_target_input_domain_padding_bbox_and_rect_scale(self, tmp_path):
+        """Verify input-domain targets keep raw 128-padding trim and record anisotropic xy_scale."""
+        import json
+
+        from ultralytics.models.signalseq.dataset import SignalSeqPhysDataset
+
+        root = tmp_path / "ds_pad"
+        img_dir = root / "images" / "train"
+        lbl_dir = root / "labels" / "train"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        lbl_dir.mkdir(parents=True, exist_ok=True)
+        d, h, w = 24, 64, 64
+        pad = 6
+        vol = np.full((d, h, w), 50, dtype=np.uint8)
+        yy, xx = np.mgrid[0:h, 0:w]
+        rr = np.hypot(xx - 31.5, yy - 31.5)
+        # Continuous copper via wall (r=12..15) so via_r is estimated purely from the CT volume (no .json needed)
+        vol[:, (rr >= 12) & (rr <= 15)] = 210
+        for z in range(10, 15):
+            vol[z][(rr >= 22) & (rr <= 25)] = 220
+        vol[:, :pad, :] = 128
+        vol[:, -pad:, :] = 128
+        vol[:, :, :pad] = 128
+        vol[:, :, -pad:] = 128
+        stem = "sample_train_0_ROI-64x64x24-6um"
+        raw = img_dir / f"{stem}.raw"
+        vol.tofile(raw)
+        (lbl_dir / f"{stem}.txt").write_text("0 10 14\n", encoding="utf-8")
+
+        ds = SignalSeqPhysDataset(img_dir, train=False, imgsz=64, phys_target_domain="input")
+        pt = ds.items[0]["phys_targets"][0]
+        assert pt["applied"] and abs(pt["z_refined"] - 12.0) < 0.75
+        cache = json.loads((root / "labels" / "train.cache").read_text(encoding="utf-8"))
+        phys = next(iter(cache["entries"].values()))["phys"]
+        assert phys["domain"] == "input_64"
+        assert phys["xy_scale"] == [1.0, 1.0]
+        assert phys["layers"][0]["valid_bbox"] == [7, 56, 7, 56]
+
+        # Non-square raw ROI: record independent x/y scale used for anisotropic ring mapping.
+        root2 = tmp_path / "ds_rect"
+        img2 = root2 / "images" / "train"
+        lbl2 = root2 / "labels" / "train"
+        img2.mkdir(parents=True, exist_ok=True)
+        lbl2.mkdir(parents=True, exist_ok=True)
+        stem2 = "rect_train_0_ROI-64x32x24-6um"
+        raw2 = img2 / f"{stem2}.raw"
+        np.full((24, 32, 64), 50, dtype=np.uint8).tofile(raw2)
+        (lbl2 / f"{stem2}.txt").write_text("0 6 12\n", encoding="utf-8")
+        SignalSeqPhysDataset(img2, train=False, imgsz=32, phys_target_domain="input")
+        cache2 = json.loads((root2 / "labels" / "train.cache").read_text(encoding="utf-8"))
+        phys2 = next(iter(cache2["entries"].values()))["phys"]
+        assert phys2["xy_scale"] == [0.5, 1.0]
+        assert phys2["layers"][0]["valid_bbox"] == [1, 30, 1, 30]
+
+    def test_phys_target_valid_bbox_and_anisotropic_ring(self):
+        """Verify valid_bbox masks outside artifacts and anisotropic xy_scale tracks elliptical geometry."""
+        assert _scale_valid_bbox((10, 50, 5, 25), 64, 32, 32) == (6, 24, 5, 25)
+        # Downsampling (419 -> 128): 3x3 Sobel neighbors at ix-1 / ix+1 must remain inside real pixels.
+        assert _scale_valid_bbox((26, 397, 1, 417), 419, 419, 128) == (9, 120, 1, 126)
+        assert _scale_valid_bbox((1, 397, 1, 417), 419, 419, 128) == (1, 120, 1, 126)
+        assert _scale_valid_bbox((26, 417, 1, 417), 419, 419, 128) == (9, 126, 1, 126)
+
+        vol = np.full((24, 64, 64), 0.5, dtype=np.float32)
+        for z in (17, 18, 19):
+            vol[z, 24:40, 2:5] = 1.0
+        pt_no = _compute_physical_peak_target(vol, 10, 20, via_r=18.0, res_um=6.0)
+        assert pt_no["applied"] and abs(pt_no["z_refined"] - 18.0) < 1e-6
+        pt_bbox = _compute_physical_peak_target(
+            vol, 10, 20, via_r=18.0, res_um=6.0, valid_bbox=(7, 56, 7, 56)
+        )
+        assert not pt_bbox["applied"]
+
+        vol2 = np.full((24, 32, 32), 0.3, dtype=np.float32)
+        yy, xx = np.mgrid[0:32, 0:32]
+        dx, dy = xx - 15.5, yy - 15.5
+        radius2 = (dx / 0.5) ** 2 + dy**2
+        ring = (radius2 >= 10**2) & (radius2 <= 12**2)
+        for z in range(10, 15):
+            vol2[z][ring] = 0.9
+        pt_aniso = _compute_physical_peak_target(
+            vol2, 10, 14, via_r=6.0, res_um=6.0, xy_scale=(0.5, 1.0)
+        )
+        assert pt_aniso["applied"] and abs(pt_aniso["z_refined"] - 12.0) < 1e-6

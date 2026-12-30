@@ -50,7 +50,6 @@ class SignalSeqTrainer(BaseTrainer):
         "no_zflip",
         "freeze_enc",
         "freeze_enc_bn",
-        "phys_label_dir",
         "phys_mode",
         "phys_target_domain",
     )
@@ -176,7 +175,6 @@ class SignalSeqTrainer(BaseTrainer):
                 max_len=max_len,
                 zflip_p=zflip_p,
                 imgsz=int(self.args.imgsz),
-                phys_label_dir=self.seq_opts.get("phys_label_dir"),
                 phys_target_domain=str(self.seq_opts.get("phys_target_domain", "input")),
             )
         return SignalSeqDataset(
@@ -241,7 +239,6 @@ class SignalSeqTrainer(BaseTrainer):
                 save_dir=self.save_dir,
                 args=self.args,
                 _callbacks=self.callbacks,
-                phys_label_dir=self.seq_opts.get("phys_label_dir"),
                 phys_target_domain=str(self.seq_opts.get("phys_target_domain", "input")),
             )
         self.loss_names = ("mask_loss", "dice_loss", "center_loss", "roi_loss")
