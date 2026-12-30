@@ -531,6 +531,11 @@ class TestSignalSeqPhysNet:
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in head.phys_attn_head.parameters())
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in head.phys_stem.parameters())
 
+        # Replicate-padded in-graph Sobel must produce zero border step artifacts on constant non-zero images
+        const_img = torch.full((2, 1, 64, 64), 0.75, dtype=torch.float32)
+        grid_const = head._compute_cartesian_sobel_grid(const_img, 8, 8)
+        assert float(grid_const[:, :2].max().item()) < 2e-3, f"Border Sobel spike detected: {grid_const[:, :2].max()}"
+
         # ONNX export: only 2 inputs ["volume", "res_um"], zero external "phys" input
         onnx_file = tmp_path / "yolov8n_signalseq_phys.onnx"
         exported = model.export(format="onnx", imgsz=64, z=24, dynamic=True, output=str(onnx_file))

@@ -2283,7 +2283,8 @@ class SignalSeqPhysHead(nn.Module):
     def _compute_cartesian_sobel_grid(self, in_gray: torch.Tensor, ah: int, aw: int) -> torch.Tensor:
         """Compute pure-Cartesian 3-channel [Sobel_Avg, Sobel_Max, Gray_Avg] at P3 grid (ah, aw) inside the graph."""
         k = self.sobel_kernel.to(device=in_gray.device, dtype=in_gray.dtype)
-        g = F.conv2d(in_gray, k, padding=1)  # (N, 2, H, W)
+        # Replicate-pad before 3x3 Sobel so non-zero image borders never create artificial step edges
+        g = F.conv2d(F.pad(in_gray, (1, 1, 1, 1), mode="replicate"), k, padding=0)  # (N, 2, H, W)
         smag = torch.sqrt(g[:, 0:1].pow(2) + g[:, 1:2].pow(2) + 1e-6)  # (N, 1, H, W)
         ih, iw = int(in_gray.shape[2]), int(in_gray.shape[3])
         if ih == ah and iw == aw:
