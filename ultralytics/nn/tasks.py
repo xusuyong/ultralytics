@@ -1203,7 +1203,18 @@ class SignalSeqModel(BaseModel):
                 head._last_aux_s = None
                 head._last_aux_p = None
 
-        enc_chunk = int(getattr(self, "enc_chunk_size", 256))
+        enc_chunk = int(getattr(self, "enc_chunk_size", 512))
+        n_tot = x.shape[0]
+        valid_idx = None
+        if is_seq_head and valid is not None and not getattr(head, "export", False) and not profile and not embed:
+            v_mask = valid.reshape(-1) > 0.5
+            n_valid = int(v_mask.sum().item())
+            if 0 < n_valid < n_tot:
+                valid_idx = torch.nonzero(v_mask, as_tuple=False).squeeze(1)
+
+        x_enc = x.index_select(0, valid_idx) if valid_idx is not None else x
+        n_enc = x_enc.shape[0]
+
         use_chunk_ckpt = (
             is_seq_head
             and self.training
@@ -1212,13 +1223,13 @@ class SignalSeqModel(BaseModel):
             and not profile
             and not embed
             and enc_chunk > 0
-            and (b * z) > enc_chunk
+            and n_enc > enc_chunk
         )
 
         try:
-            if use_chunk_ckpt:
+            if use_chunk_ckpt or valid_idx is not None:
                 tap_f = [head.f] if isinstance(head.f, int) else list(head.f)
-                enc_has_grad = x.requires_grad or any(p.requires_grad for p in self.model[:-1].parameters())
+                enc_has_grad = x_enc.requires_grad or any(p.requires_grad for p in self.model[:-1].parameters())
 
                 def _run_2d_chunk(x_c: torch.Tensor) -> tuple[torch.Tensor, ...]:
                     yc = []
@@ -1230,18 +1241,26 @@ class SignalSeqModel(BaseModel):
                         yc.append(cur if (m.i in self.save) else None)
                     return tuple(cur if j == -1 else yc[j] for j in tap_f)
 
-                n_tot = x.shape[0]
-                tap_chunks: list[list[torch.Tensor]] = [[] for _ in tap_f]
-                for s0 in range(0, n_tot, enc_chunk):
-                    x_sub = x[s0 : s0 + enc_chunk]
-                    if enc_has_grad:
-                        outs = torch.utils.checkpoint.checkpoint(_run_2d_chunk, x_sub, use_reentrant=False)
-                    else:
-                        with torch.no_grad():
-                            outs = _run_2d_chunk(x_sub)
-                    for ti, t_out in enumerate(outs):
-                        tap_chunks[ti].append(t_out)
-                merged_taps = [torch.cat(tc, dim=0) for tc in tap_chunks]
+                if use_chunk_ckpt:
+                    tap_chunks: list[list[torch.Tensor]] = [[] for _ in tap_f]
+                    for s0 in range(0, n_enc, enc_chunk):
+                        x_sub = x_enc[s0 : s0 + enc_chunk]
+                        if enc_has_grad:
+                            outs = torch.utils.checkpoint.checkpoint(_run_2d_chunk, x_sub, use_reentrant=False)
+                        else:
+                            with torch.no_grad():
+                                outs = _run_2d_chunk(x_sub)
+                        for ti, t_out in enumerate(outs):
+                            tap_chunks[ti].append(t_out)
+                    merged_taps = [torch.cat(tc, dim=0) for tc in tap_chunks]
+                else:
+                    merged_taps = list(_run_2d_chunk(x_enc))
+
+                if valid_idx is not None:
+                    merged_taps = [
+                        t.new_zeros((n_tot, *t.shape[1:])).index_copy(0, valid_idx, t) for t in merged_taps
+                    ]
+
                 head_in = merged_taps[0] if isinstance(head.f, int) else merged_taps
                 return head(head_in)
 

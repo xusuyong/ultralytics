@@ -2310,6 +2310,12 @@ class SignalSeqPhysHead(nn.Module):
             phys = phys.to(device=s_seq.device, dtype=s_seq.dtype)
         p_seq = self.phys_stem(phys)  # (B, c_phys_emb, Z)
 
+        valid = self._valid
+        if valid is not None:
+            v_pre = valid.unsqueeze(1)
+            s_seq = s_seq * v_pre
+            p_seq = p_seq * v_pre
+
         if not self.export and self.training:
             self._last_aux_s = self.aux_s_head(s_seq)
             self._last_aux_p = self.aux_p_head(p_seq)

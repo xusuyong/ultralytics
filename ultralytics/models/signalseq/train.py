@@ -44,7 +44,7 @@ class _SeqDataLoader(DataLoader):
 class SignalSeqTrainer(BaseTrainer):
     """Trainer for 2.5D SignalSeq models inheriting Ultralytics BaseTrainer."""
 
-    _EXTRA_KEYS = ("max_len", "no_zflip", "freeze_enc", "freeze_enc_bn", "phys_label_dir", "phys_mode")
+    _EXTRA_KEYS = ("max_len", "enc_chunk", "no_zflip", "freeze_enc", "freeze_enc_bn", "phys_label_dir", "phys_mode")
 
     def __init__(
         self,
@@ -73,10 +73,13 @@ class SignalSeqTrainer(BaseTrainer):
         return resolve_signalseq_data(self.args.data)
 
     def set_model_attributes(self) -> None:
-        """Attach class names and map `freeze_enc=True` onto native `args.freeze` before BaseTrainer builds optimizer."""
+        """Attach class names, 2D encoder chunk size, and map `freeze_enc=True` onto native `args.freeze`."""
+        m = unwrap_model(self.model)
         self.model.names = self.data.get("names", {0: "mask", 1: "center"})
+        if "enc_chunk" in self.seq_opts:
+            m.enc_chunk_size = int(self.seq_opts["enc_chunk"])
         if self.seq_opts.get("freeze_enc", False) and self.args.freeze is None:
-            n_enc = len(unwrap_model(self.model).model) - 1
+            n_enc = len(m.model) - 1
             self.args.freeze = n_enc
             LOGGER.info(f"SignalSeqTrainer: freeze_enc=True -> setting args.freeze={n_enc} (freezing model[:{n_enc}]).")
 
@@ -107,6 +110,7 @@ class SignalSeqTrainer(BaseTrainer):
             verbose=verbose and RANK in {-1, 0},
             freeze_enc_bn=freeze_enc_bn,
         )
+        model.enc_chunk_size = int(self.seq_opts.get("enc_chunk", 512))
         if weights is not None:
             if isinstance(weights, (str,)):
                 weights, _ = load_checkpoint(weights)
