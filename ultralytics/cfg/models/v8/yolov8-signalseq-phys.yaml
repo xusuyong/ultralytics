@@ -1,7 +1,7 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-# Ultralytics YOLOv8 SignalSeqPhysNet (Physics-Informed Dual-Stream 2.5D CT Signal Layer Localization)
-# Fuses 2D YOLOv8 slice semantics (P3/8, P4/16, P5/32) with full-resolution 72-ch radial physics profile maps [G, S, sigma_theta]
+# Ultralytics YOLOv8 SignalSeqPhysNet (Pure-Cartesian In-Graph Sobel Attention 2.5D CT Signal Layer Localization)
+# Single-channel grayscale CT input -> 2D YOLOv8 semantics (P3/8, P4/16, P5/32) + in-graph Cartesian Sobel attention
 
 # Parameters
 nc: 4 # output channels: 0=mask, 1=center_heat, 2=offset, 3=half_width
@@ -28,6 +28,6 @@ backbone:
   - [-1, 3, C2f, [1024, True]] # 8
   - [-1, 1, SPPF, [1024, 5]] # 9 (P5/32 feature tap)
 
-# SignalSeqPhysHead: dual-stream fusion + FiLM(res_um) + dilated 1D TCN -> (B, 4, Z)
+# SignalSeqPhysHead: in-graph Cartesian Sobel attention + FiLM(res_um) + dilated 1D TCN -> (B, 4, Z)
 head:
-  - [[4, 6, 9], 1, SignalSeqPhysHead, [nc, 128, 128, 72, 64]]
+  - [[4, 6, 9], 1, SignalSeqPhysHead, [nc, 128, 128, 64]]

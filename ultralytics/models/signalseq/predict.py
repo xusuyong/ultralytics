@@ -18,8 +18,8 @@ from ultralytics.nn.tasks import SignalSeqModel, load_checkpoint
 from ultralytics.utils import DEFAULT_CFG, LOGGER, colorstr
 from ultralytics.utils.torch_utils import select_device, smart_inference_mode
 
-from .dataset import DEFAULT_IMGSZ, RAW_SHAPE_RE, load_raw_volume, prepare_stack
-from .postproc import decode_layers
+from .dataset import DEFAULT_IMGSZ, RAW_SHAPE_RE, load_raw_volume, parse_resolution_um, prepare_stack
+from .postproc import decode_layers, decode_phys_layers
 
 
 class SignalSeqResult:
@@ -332,21 +332,35 @@ class SignalSeqPredictor:
         for idx, (raw_path, mem_vol) in enumerate(items, 1):
             vol = mem_vol if mem_vol is not None else load_raw_volume(raw_path)
             x_np = prepare_stack(vol, size=imgsz)[None]  # (1, Z, imgsz, imgsz)
+            res_um_val = parse_resolution_um(raw_path, default=6.0)
 
             if self.ort_session is not None:
-                inp_name = self.ort_session.get_inputs()[0].name
-                logits = self.ort_session.run(None, {inp_name: x_np.astype(np.float32)})[0][0]  # (2, Z)
-                mask_p = 1.0 / (1.0 + np.exp(-np.clip(logits[0], -50.0, 50.0)))
-                heat_p = 1.0 / (1.0 + np.exp(-np.clip(logits[1], -50.0, 50.0)))
+                ort_inputs = {inp.name: inp for inp in self.ort_session.get_inputs()}
+                feed = {self.ort_session.get_inputs()[0].name: x_np.astype(np.float32)}
+                if "res_um" in ort_inputs:
+                    feed["res_um"] = np.array([[res_um_val]], dtype=np.float32)
+                logits_np = self.ort_session.run(None, feed)[0][0]  # (2 or 4, Z)
+                mask_p = 1.0 / (1.0 + np.exp(-np.clip(logits_np[0], -50.0, 50.0)))
+                heat_p = 1.0 / (1.0 + np.exp(-np.clip(logits_np[1], -50.0, 50.0)))
+                off_raw = logits_np[2] if logits_np.shape[0] >= 4 else None
+                hw_raw = logits_np[3] if logits_np.shape[0] >= 4 else None
             else:
                 x_t = torch.from_numpy(x_np).to(self.device)
+                res_t = torch.tensor([[res_um_val]], device=self.device, dtype=torch.float32)
                 use_amp = self.device is not None and self.device.type == "cuda"
                 with torch.amp.autocast("cuda", enabled=use_amp):
-                    logits = self.model(x_t)[0]  # (2, Z)
+                    logits = self.model(x_t, res_um=res_t)[0]  # (2 or 4, Z)
                 mask_p = torch.sigmoid(logits[0].float()).cpu().numpy()
                 heat_p = torch.sigmoid(logits[1].float()).cpu().numpy()
+                off_raw = logits[2].float().cpu().numpy() if logits.shape[0] >= 4 else None
+                hw_raw = logits[3].float().cpu().numpy() if logits.shape[0] >= 4 else None
 
-            layers = decode_layers(mask_p, heat_p, thr_mask=conf, thr_peak=thr_peak, nms=nms_win, win=center_win)
+            if off_raw is not None:
+                layers = decode_phys_layers(
+                    mask_p, heat_p, off_raw, hw_raw, thr_mask=conf, thr_peak=thr_peak, res_um=res_um_val
+                )
+            else:
+                layers = decode_layers(mask_p, heat_p, thr_mask=conf, thr_peak=thr_peak, nms=nms_win, win=center_win)
             res = SignalSeqResult(raw_path, vol, mask_p, heat_p, layers, thr_mask=conf)
             res.save_dir = save_dir
             summary_records.append(res.to_dict(save_conf=save_conf))

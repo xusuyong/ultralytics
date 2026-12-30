@@ -479,7 +479,7 @@ def seq_collate_fn(batch: list[dict]) -> dict:
     }
 
 
-# ==================== SignalSeqPhysNet (Physics-Informed Dual-Stream) Dataset ====================
+# ==================== SignalSeqPhysNet (Pure-Cartesian Physics-Supervised) Dataset ====================
 
 RES_UM_RE = re.compile(r"-(\d+(?:\.\d+)?)um\b", re.IGNORECASE)
 
@@ -488,28 +488,6 @@ def parse_resolution_um(path: str | Path, default: float = 6.0) -> float:
     """Parse slice spacing in micrometers from volume filename (e.g. `...-6um.raw` -> 6.0)."""
     m = RES_UM_RE.search(Path(path).name)
     return float(m.group(1)) if m else float(default)
-
-
-def _import_bd_phys():
-    """Import C++ pybind11 module `bd_phys` (single source of truth for PhysicsProfile & EstimateViaAxis3D)."""
-    import os
-    import sys
-
-    try:
-        import bd_phys
-
-        return bd_phys
-    except ImportError:
-        candidates = [
-            os.environ.get("BD_PHYS_DIR", ""),
-            "/home/xsy/cppcode/BackDrill/backdrill-ct/build/python",
-        ]
-        for c in candidates:
-            if c and Path(c).is_dir() and c not in sys.path:
-                sys.path.insert(0, c)
-        import bd_phys
-
-        return bd_phys
 
 
 def _load_phys_sidecar(raw_path: Path, phys_dir: Path | None, split_name: str) -> dict | None:
@@ -727,7 +705,7 @@ def _compute_physical_peak_target(
 def _estimate_via_radius_fallback(
     raw_path: Path, w: int, h: int, rois: list[LayerRoi], phys_doc: dict | None, vol: np.ndarray | None = None
 ) -> float:
-    """Resolve via radius prior (px) from P0 phys sidecar, xanylabeling .json baiquan, ROI box, or volume radial profile."""
+    """Resolve via outer wall radius (px) for supervision-only Sobel peak target computation."""
     if phys_doc and phys_doc.get("layers"):
         vr = [float(l.get("via_radius_px", 0.0)) for l in phys_doc["layers"] if float(l.get("via_radius_px", 0.0)) > 2.0]
         if vr:
@@ -746,44 +724,21 @@ def _estimate_via_radius_fallback(
                 return float(np.median(bq))
         except Exception:
             pass
+    if vol is not None:
+        vr_auto = _estimate_via_radius_from_vol(vol)
+        if vr_auto > 3.0:
+            return vr_auto
     for r in rois:
         if r is not None:
             bf = r[0]
             sig_r = 0.5 * max((bf[2] - bf[0]) * w, (bf[3] - bf[1]) * h)
             if sig_r > 4.0:
                 return 0.55 * sig_r
-    if vol is not None:
-        return _estimate_via_radius_from_vol(vol)
     return 0.14 * min(w, h)
 
 
-def _transform_centers_xy(
-    cx_z: np.ndarray, cy_z: np.ndarray, rot_k: int, hflip: bool, h: int, w: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply exact same rot90 (counter-clockwise k times) + hflip to per-slice (cx, cy) coordinates."""
-    cx = cx_z.astype(np.float64, copy=True)
-    cy = cy_z.astype(np.float64, copy=True)
-    k = rot_k % 4
-    # np.rot90(vol, k, axes=(1, 2)) rotates (y, x) CCW:
-    #   k=1: new_y = (W-1) - x, new_x = y
-    #   k=2: new_y = (H-1) - y, new_x = (W-1) - x
-    #   k=3: new_y = x,         new_x = (H-1) - y
-    cur_h, cur_w = float(h), float(w)
-    if k == 1:
-        cx, cy = cy, (cur_w - 1.0) - cx
-        cur_h, cur_w = cur_w, cur_h
-    elif k == 2:
-        cx, cy = (cur_w - 1.0) - cx, (cur_h - 1.0) - cy
-    elif k == 3:
-        cx, cy = (cur_h - 1.0) - cy, cx
-        cur_h, cur_w = cur_w, cur_h
-    if hflip:
-        cx = (cur_w - 1.0) - cx
-    return cx, cy
-
-
 class SignalSeqPhysDataset(SignalSeqDataset):
-    """Physics-Informed Dual-Stream Dataset using C++ `bd_phys` (single source of truth)."""
+    """Pure-Cartesian Single-Channel Dataset with automatic Sobel physical-peak supervision cached in `<split>.cache`."""
 
     def __init__(
         self,
@@ -793,18 +748,10 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         zflip_p: float = 0.5,
         imgsz: int = DEFAULT_IMGSZ,
         phys_label_dir: str | Path | None = None,
-        r_bins: int = 24,
-        n_theta: int = 36,
-        r_min_frac: float = 0.5,
-        r_max_frac: float = 3.0,
     ):
-        """Initialize SignalSeqPhysDataset and precompute C++ 3D via axes per volume."""
+        """Initialize SignalSeqPhysDataset (zero external C++ binding or polar profile required)."""
         super().__init__(img_path=img_path, train=train, max_len=max_len, zflip_p=zflip_p, imgsz=imgsz)
         self.phys_label_dir = Path(phys_label_dir) if phys_label_dir else None
-        self.r_bins = int(r_bins)
-        self.n_theta = int(n_theta)
-        self.r_min_frac = float(r_min_frac)
-        self.r_max_frac = float(r_max_frac)
         self.split_name = self.img_path.name
         self._init_phys_metadata()
 
@@ -813,8 +760,7 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         pass
 
     def _init_phys_metadata(self) -> None:
-        """Attach `(lo, hi)` percentiles, resolution_um, via_radius_px, physics focus targets (cached in `<split>.cache`), and 3D via axes."""
-        bd_phys = _import_bd_phys()
+        """Attach `(lo, hi)` percentiles, resolution_um, and heteroscedastic physical focus peak targets (cached in `<split>.cache`)."""
         cache_path = self._split_cache_path()
         old_entries = self._read_split_cache(cache_path)
 
@@ -831,7 +777,6 @@ class SignalSeqPhysDataset(SignalSeqDataset):
             key = self._item_cache_key(rp)
             w, h, d = parse_raw_shape(rp)
             res_um = parse_resolution_um(rp, default=6.0)
-            vol = load_raw_volume(rp)
             st_raw = rp.stat()
             sig_layers = [[int(a), int(b)] for a, b in it["layers"]]
 
@@ -842,6 +787,17 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                 and cached.get("mtime_ns") == st_raw.st_mtime_ns
             )
 
+            phys_doc = _load_phys_sidecar(rp, self.phys_label_dir, self.split_name)
+            source = "sidecar" if phys_doc is not None else ""
+            if phys_doc is None and file_match:
+                cached_phys = cached.get("phys")
+                if isinstance(cached_phys, dict) and cached_phys.get("layers_key") == sig_layers:
+                    phys_doc = cached_phys
+                    source = "cache"
+
+            need_vol = not (file_match and "lo" in cached and "hi" in cached) or (phys_doc is None)
+            vol = load_raw_volume(rp) if need_vol else None
+
             # 1) 1%/99% percentile stats (lo, hi)
             if file_match and "lo" in cached and "hi" in cached:
                 lo, hi = int(cached["lo"]), int(cached["hi"])
@@ -850,20 +806,10 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                 cache_dirty = True
             it["lo"], it["hi"] = lo, hi
 
-            # 2) Physics focus targets: explicit sidecar > unified `<split>.cache` > auto-compute
-            phys_doc = _load_phys_sidecar(rp, self.phys_label_dir, self.split_name)
-            source = "sidecar" if phys_doc is not None else ""
-
-            if phys_doc is None and file_match:
-                cached_phys = cached.get("phys")
-                if isinstance(cached_phys, dict) and cached_phys.get("layers_key") == sig_layers:
-                    phys_doc = cached_phys
-                    source = "cache"
-
-            rois = it.get("rois", [])
-            via_r = _estimate_via_radius_fallback(rp, w, h, rois, phys_doc, vol=vol)
-
+            # 2) Physics focus targets (for heteroscedastic supervision only)
             if phys_doc is None:
+                rois = it.get("rois", [])
+                via_r = _estimate_via_radius_fallback(rp, w, h, rois, None, vol=vol)
                 auto_layers = []
                 for li, (zf, zl) in enumerate(it["layers"]):
                     sig_r = 0.0
@@ -890,7 +836,6 @@ class SignalSeqPhysDataset(SignalSeqDataset):
             else:
                 n_computed += 1
 
-            # Parse per-layer physics targets aligned with it["layers"]
             phys_targets = []
             doc_layers = phys_doc.get("layers", []) if phys_doc else []
             for li, (zf, zl) in enumerate(it["layers"]):
@@ -920,13 +865,8 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                         }
                     )
 
-            # Precompute C++ 3D via axis once per volume (~3.8 ms/vol)
-            ax = bd_phys.estimate_via_axis_3d(vol, cx_init=0.5 * w, cy_init=0.5 * h, pad_r=via_r, resolution_um=res_um)
             it["res_um"] = res_um
-            it["via_r"] = via_r
             it["phys_targets"] = phys_targets
-            it["cx_per_z"] = np.asarray(ax["cx_per_z"], dtype=np.float64)
-            it["cy_per_z"] = np.asarray(ax["cy_per_z"], dtype=np.float64)
 
         if new_entries and (cache_dirty or set(new_entries.keys()) != set(old_entries.keys())):
             self._write_split_cache(cache_path, new_entries)
@@ -938,54 +878,28 @@ class SignalSeqPhysDataset(SignalSeqDataset):
         )
 
     def __getitem__(self, i: int) -> dict:
-        """Load volume, apply synchronized XY/Z augmentation, extract full-res C++ PhysicsProfile & 128x128 stack."""
-        bd_phys = _import_bd_phys()
+        """Load volume, prepare single-channel 128x128 Cartesian stack, and apply XY/Z augmentation."""
         it = self.items[i]
-        vol = load_raw_volume(it["raw"])  # (D, H, W) uint8
-        d, h, w = vol.shape
+        vol = load_raw_volume(it["raw"])
+        x = prepare_stack(vol, size=self.imgsz, lo=it.get("lo"), hi=it.get("hi"))
+        d = x.shape[0]
         layers = list(it["layers"])
         rois = list(it.get("rois", [None] * len(layers)))
         phys_targets = [dict(pt) for pt in it["phys_targets"]]
-        cx_z = it["cx_per_z"].copy()
-        cy_z = it["cy_per_z"].copy()
-        via_r = float(it["via_r"])
         res_um = float(it["res_um"])
 
         if self.train:
             k = random.randint(0, 3)
+            if k:
+                x = np.ascontiguousarray(np.rot90(x, k, axes=(1, 2)))
             hflip = random.random() < 0.5
-            # Perturb hole center ±2 px to simulate real alignment jitter (full-res space)
-            dx_jit = random.uniform(-2.0, 2.0)
-            dy_jit = random.uniform(-2.0, 2.0)
-
-            vol_aug = np.rot90(vol, k, axes=(1, 2)) if k > 0 else vol
             if hflip:
-                vol_aug = vol_aug[:, :, ::-1]
-            vol_aug = np.ascontiguousarray(vol_aug, dtype=np.uint8)
-            cx_z, cy_z = _transform_centers_xy(cx_z, cy_z, k, hflip, h, w)
-            cx_z = cx_z + dx_jit
-            cy_z = cy_z + dy_jit
+                x = np.ascontiguousarray(x[:, :, ::-1])
 
-            # Extract full-resolution radial physics profile AFTER augmentation via C++ bd_phys
-            phys = bd_phys.extract_physics_profile(
-                vol_aug,
-                via_radius_px=via_r,
-                cx_per_z=cx_z,
-                cy_per_z=cy_z,
-                r_bins=self.r_bins,
-                n_theta=self.n_theta,
-                r_min_frac=self.r_min_frac,
-                r_max_frac=self.r_max_frac,
-                normalize=True,
-            )  # (3*R, D) float32
-
-            # Stream-S: downsample to imgsz and apply consistent small pixel shift
-            x = prepare_stack(vol_aug, size=self.imgsz, lo=it.get("lo"), hi=it.get("hi"))
-            sx = int(round(dx_jit * self.imgsz / max(1, w)))
-            sy = int(round(dy_jit * self.imgsz / max(1, h)))
-            if sx != 0 or sy != 0:
+            _, hs, ws = x.shape
+            sy, sx = random.randint(-2, 2), random.randint(-2, 2)
+            if sy or sx:
                 sh = np.zeros_like(x)
-                _, hs, ws = x.shape
                 y_src = slice(max(0, -sy), min(hs, hs - sy))
                 y_dst = slice(max(0, sy), min(hs, hs + sy))
                 x_src = slice(max(0, -sx), min(ws, ws - sx))
@@ -997,15 +911,14 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                 None
                 if r is None
                 else (
-                    _transform_norm_box(r[0], k, hflip, sy, sx, self.imgsz, self.imgsz),
-                    _transform_norm_box(r[1], k, hflip, sy, sx, self.imgsz, self.imgsz),
+                    _transform_norm_box(r[0], k, hflip, sy, sx, hs, ws),
+                    _transform_norm_box(r[1], k, hflip, sy, sx, hs, ws),
                 )
                 for r in rois
             ]
 
             if random.random() < self.zflip_p:
                 x = np.ascontiguousarray(x[::-1])
-                phys = np.ascontiguousarray(phys[:, ::-1])
                 paired = sorted(
                     (
                         (
@@ -1032,7 +945,6 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                 w0 = self._sample_crop_start(d, self.max_len, layers)
                 w1 = w0 + self.max_len - 1
                 x = x[w0 : w0 + self.max_len]
-                phys = np.ascontiguousarray(phys[:, w0 : w0 + self.max_len])
                 new_layers, new_rois, new_pts = [], [], []
                 for (a, b), r, pt in zip(layers, rois, phys_targets):
                     if b < w0 or a > w1:
@@ -1056,23 +968,9 @@ class SignalSeqPhysDataset(SignalSeqDataset):
                         }
                     )
                 layers, rois, phys_targets = new_layers, new_rois, new_pts
-        else:
-            phys = bd_phys.extract_physics_profile(
-                vol,
-                via_radius_px=via_r,
-                cx_per_z=cx_z,
-                cy_per_z=cy_z,
-                r_bins=self.r_bins,
-                n_theta=self.n_theta,
-                r_min_frac=self.r_min_frac,
-                r_max_frac=self.r_max_frac,
-                normalize=True,
-            )
-            x = prepare_stack(vol, size=self.imgsz, lo=it.get("lo"), hi=it.get("hi"))
 
         return {
             "x": torch.from_numpy(x),
-            "phys": torch.from_numpy(phys),
             "res_um": res_um,
             "layers": layers,
             "rois": rois,
@@ -1083,15 +981,13 @@ class SignalSeqPhysDataset(SignalSeqDataset):
 
 
 def seq_phys_collate_fn(batch: list[dict]) -> dict:
-    """Collate variable-depth dual-stream samples with heteroscedastic physics supervision targets."""
+    """Collate variable-depth single-channel volumes with heteroscedastic physics supervision targets."""
     b = len(batch)
     lmax = max(s["x"].shape[0] for s in batch)
     _, h, w = batch[0]["x"].shape
-    c_phys = batch[0]["phys"].shape[0]
     hf, wf = max(1, h // 8), max(1, w // 8)
 
     img = torch.zeros(b, lmax, h, w)
-    phys = torch.zeros(b, c_phys, lmax)
     res_um = torch.zeros(b, 1)
     valid = torch.zeros(b, lmax)
     mask_t = torch.zeros(b, lmax)
@@ -1111,7 +1007,6 @@ def seq_phys_collate_fn(batch: list[dict]) -> dict:
         n = s["x"].shape[0]
         r_um = float(s.get("res_um", 6.0))
         img[k, :n] = s["x"]
-        phys[k, :, :n] = s["phys"]
         res_um[k, 0] = r_um
         valid[k, :n] = 1.0
 
@@ -1169,7 +1064,6 @@ def seq_phys_collate_fn(batch: list[dict]) -> dict:
 
     return {
         "img": img,
-        "phys": phys,
         "res_um": res_um,
         "valid": valid,
         "mask": mask_t,

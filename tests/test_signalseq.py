@@ -478,3 +478,110 @@ class TestOnnxAndEndToEnd:
         # Backbone weights must remain bit-for-bit identical (no weight decay or gradient step applied)
         after_enc_w = trainer.model.model[0].c1.weight.detach().cpu()
         assert torch.equal(init_enc_w, after_enc_w)
+
+
+# ---------------------------------------------------------------------------
+# 5. SignalSeqPhysNet (Pure-Cartesian In-Graph Sobel Attention, single-channel input)
+# ---------------------------------------------------------------------------
+class TestSignalSeqPhysNet:
+    """Tests for single-channel in-graph Cartesian Sobel SignalSeqPhysNet."""
+
+    def test_physnet_variable_z_forward_grad_and_onnx_parity(self, tmp_path):
+        """Verify 4-ch output, gradient flow into phys_attn_head/phys_stem, and ONNX dynamic-Z parity (volume + res_um)."""
+        onnxruntime = pytest.importorskip("onnxruntime")
+
+        model = SignalSeq("yolov8n-signalseq-phys.yaml")
+        pt_model = model.model.cpu().float().eval()
+
+        for z in (8, 25):
+            vol = torch.rand(1, z, 64, 64)
+            res = torch.tensor([[6.0]], dtype=torch.float32)
+            with torch.no_grad():
+                y = pt_model(vol, res)
+            assert y.shape == (1, 4, z)
+            assert torch.isfinite(y).all()
+
+        # Backward check: gradients must reach attn_head, phys_attn_head, and phys_stem
+        pt_model.train()
+        batch = {
+            "img": torch.rand(2, 16, 64, 64),
+            "res_um": torch.tensor([[6.0], [9.0]]),
+            "valid": torch.ones(2, 16),
+            "mask": torch.zeros(2, 16),
+            "mask_w": torch.ones(2, 16),
+            "heat": torch.zeros(2, 16),
+            "off_t": torch.zeros(2, 16),
+            "off_mask": torch.zeros(2, 16),
+            "hw_t": torch.ones(2, 16) * 3.0,
+            "hw_mask": torch.zeros(2, 16),
+            "roi_mask": torch.zeros(2, 16, 8, 8),
+            "roi_valid": torch.ones(2, 16),
+        }
+        batch["mask"][0, 4:10] = 1.0
+        batch["heat"][0, 7] = 1.0
+        batch["off_mask"][0, 6:9] = 1.0
+        batch["hw_mask"][0, 5:10] = 1.0
+        batch["roi_mask"][0, 4:10, 2:6, 2:6] = 1.0
+        loss, parts = pt_model(batch)
+        assert loss.ndim == 0 and torch.isfinite(loss)
+        loss.backward()
+        head = pt_model.model[-1]
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in head.phys_attn_head.parameters())
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in head.phys_stem.parameters())
+
+        # ONNX export: only 2 inputs ["volume", "res_um"], zero external "phys" input
+        onnx_file = tmp_path / "yolov8n_signalseq_phys.onnx"
+        exported = model.export(format="onnx", imgsz=64, z=24, dynamic=True, output=str(onnx_file))
+        sess = onnxruntime.InferenceSession(exported, providers=["CPUExecutionProvider"])
+        in_names = [inp.name for inp in sess.get_inputs()]
+        assert in_names == ["volume", "res_um"], f"Expected ['volume', 'res_um'], got {in_names}"
+
+        pt_model.eval()
+        for z in (12, 24, 53):
+            x_np = np.random.default_rng(z).random((1, z, 64, 64), dtype=np.float32)
+            r_np = np.array([[6.0]], dtype=np.float32)
+            with torch.no_grad():
+                pt_out = pt_model(torch.from_numpy(x_np), torch.from_numpy(r_np)).numpy()
+            ort_out = sess.run(None, {"volume": x_np, "res_um": r_np})[0]
+            assert ort_out.shape == (1, 4, z)
+            max_diff = float(np.max(np.abs(pt_out - ort_out)))
+            assert max_diff < 1e-3, f"PhysNet ONNX mismatch at Z={z}: max_diff={max_diff}"
+
+    def test_physnet_1ch_pt_transfer_and_e2e_train(self, tmp_path):
+        """Verify 1-ch 2D DetectionModel (like v14.pt) transfers Conv0 1:1 and trains end-to-end without bd_phys."""
+        det_1ch = DetectionModel("yolov8n.yaml", ch=1, nc=3, verbose=False).eval()
+        det_pt = tmp_path / "det_1ch.pt"
+        torch.save({"model": det_1ch}, det_pt)
+
+        seq = SignalSeq(str(det_pt), phys=True)
+        assert isinstance(seq.model, SignalSeqModel)
+        assert torch.allclose(
+            seq.model.model[0].conv.weight.detach().float(),
+            det_1ch.model[0].conv.weight.detach().float(),
+            atol=1e-6,
+        )
+
+        data_yaml = _build_synthetic_dataset(
+            tmp_path / "ds_phys",
+            train_specs=[(24, [(6, 12)]), (32, [(14, 22)])],
+            val_specs=[(26, [(8, 14)])],
+        )
+        seq.train(
+            data=str(data_yaml),
+            epochs=1,
+            imgsz=32,
+            batch=2,
+            workers=0,
+            device="cpu",
+            amp=False,
+            plots=False,
+            phys_mode=True,
+            project=str(tmp_path / "runs"),
+            name="phys_e2e",
+            exist_ok=True,
+        )
+        assert seq.trainer.best.exists()
+        onnx_p = Path(seq.export(format="onnx", imgsz=32, z=24, dynamic=True))
+        assert onnx_p.exists()
+        preds = SignalSeq(str(onnx_p))(str(tmp_path / "ds_phys" / "images" / "val"), imgsz=32, device="cpu")
+        assert len(preds) == 1

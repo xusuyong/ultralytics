@@ -21,7 +21,7 @@ from .val import SignalSeqValidator
 
 
 def _build_seq_yaml_from_2d_model(
-    det_model: BaseModel, taps: tuple[int, ...] = (4, 6, 9), phys: bool = False, c_phys: int = 72
+    det_model: BaseModel, taps: tuple[int, ...] = (4, 6, 9), phys: bool = False
 ) -> dict[str, Any]:
     """Construct a SignalSeq or SignalSeqPhysNet YAML dict from an existing 2D YOLO model's backbone configuration."""
     src_yaml = dict(getattr(det_model, "yaml", {}) or {})
@@ -39,7 +39,7 @@ def _build_seq_yaml_from_2d_model(
             "width_multiple": src_yaml.get("width_multiple", 1.0),
             "activation": src_yaml.get("activation"),
             "backbone": backbone[: max_tap + 1],
-            "head": [[list(taps), 1, "SignalSeqPhysHead", [4, 128, 128, int(c_phys), 64]]],
+            "head": [[list(taps), 1, "SignalSeqPhysHead", [4, 128, 128, 64]]],
         }
     return {
         "nc": 2,
@@ -240,14 +240,12 @@ class SignalSeq(Model):
         head.export = True
         try:
             if is_phys:
-                c_phys = int(head.c_phys)
                 dummy = (
                     torch.rand(1, int(z), int(imgsz), int(imgsz)),
-                    torch.rand(1, c_phys, int(z)),
                     torch.tensor([[6.0]], dtype=torch.float32),
                 )
-                in_names = ["volume", "phys", "res_um"]
-                dyn_axes = {"volume": {1: "Z"}, "phys": {2: "Z"}, "logits": {2: "Z"}} if dynamic else None
+                in_names = ["volume", "res_um"]
+                dyn_axes = {"volume": {1: "Z"}, "logits": {2: "Z"}} if dynamic else None
             else:
                 dummy = torch.rand(1, int(z), int(imgsz), int(imgsz))
                 in_names = ["volume"]
@@ -266,7 +264,7 @@ class SignalSeq(Model):
         finally:
             head.export = False
 
-        # Embed metadata so inference adapters auto-detect head type & phys channel count
+        # Embed metadata so inference adapters auto-detect head type
         try:
             import onnx
 
@@ -282,8 +280,7 @@ class SignalSeq(Model):
                 "names": str(getattr(export_model, "names", {0: "mask", 1: "center"})),
             }
             if is_phys:
-                meta_dict["c_phys"] = str(int(head.c_phys))
-                meta_dict["r_bins"] = str(int(head.c_phys // 3))
+                meta_dict["sobel_mode"] = "in_graph_cartesian_3x3"
             for k, v in meta_dict.items():
                 meta = m_onnx.metadata_props.add()
                 meta.key, meta.value = k, v
@@ -291,6 +288,6 @@ class SignalSeq(Model):
         except Exception as e:
             LOGGER.warning(f"SignalSeq ONNX metadata/simplify skipped: {e}")
 
-        tag = f"SignalSeqPhysNet (c_phys={head.c_phys})" if is_phys else "SignalSeq"
+        tag = "SignalSeqPhysNet (in-graph Cartesian Sobel)" if is_phys else "SignalSeq"
         LOGGER.info(f"{tag} ONNX export success (imgsz={imgsz}, dynamic_Z={dynamic}) -> {onnx_path}")
         return str(onnx_path)

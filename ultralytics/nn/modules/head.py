@@ -2159,15 +2159,17 @@ class SignalSeqHead(nn.Module):
 
 
 class SignalSeqPhysHead(nn.Module):
-    """Physics-Informed Dual-Stream SignalSeq Head (SignalSeqPhysNet).
+    """Physics-Informed Pure-Cartesian SignalSeq Head (SignalSeqPhysNet).
 
-    Fuses:
-      - Stream-S: Multi-scale 2D slice features pooled via learned spatial attention -> (B, feat, Z)
-      - Stream-P: Full-resolution radial physical profile maps [G, S, sigma_theta] -> (B, c_phys, Z)
+    Single-channel CT input only — zero polar coordinates, zero `via_r` prior, zero external `phys` tensor:
+      - Stream-S: Multi-scale 2D slice semantics (P3/P4/P5) pooled via box-supervised Cartesian ROI attention
+      - Stream-P (In-Graph Pure Cartesian Sobel Attention): Computes 3x3 isotropic Sobel gradient magnitude directly
+        inside the ONNX/TRT graph from the single-channel input frames, pools [Sobel_Avg, Sobel_Max, Gray_Avg] at P3
+        Cartesian grid resolution using learned free focus masks (able to suppress static via barrel & neighbor holes
+        while locking onto arbitrary eccentric/teardrop pads and traces) + volume-level relative Z normalization
       - FiLM conditioning on slice spacing `res_um` (B, 1)
 
-    Includes training-only modality dropout and single-stream auxiliary heads (zero export overhead),
-    and outputs 4-channel logits `(B, 4, Z)`:
+    Outputs 4-channel logits `(B, 4, Z)`:
       - ch0: mask logit
       - ch1: center heatmap logit
       - ch2: sub-slice center offset raw (decoded via `1.5 * tanh(ch2)`)
@@ -2182,11 +2184,10 @@ class SignalSeqPhysHead(nn.Module):
         nc: int = 4,
         feat: int = 128,
         ch_tcn: int = 128,
-        c_phys: int = 72,
         c_phys_emb: int = 64,
         ch: list[int] | tuple[int, ...] = (),
         dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128),
-        p_drop_phys: float = 0.20,
+        p_drop_phys: float = 0.15,
         p_drop_sem: float = 0.10,
     ):
         """Initialize SignalSeqPhysHead."""
@@ -2197,23 +2198,29 @@ class SignalSeqPhysHead(nn.Module):
         self.nl = len(ch)
         self.feat = feat
         self.ch_tcn = ch_tcn
-        self.c_phys = c_phys
+        self.c_phys_in = 36  # 6 Cartesian regions x 3 maps [s_avg, s_max, g_avg] x 2 (raw + Z-relative)
         self.c_phys_emb = c_phys_emb
         self.p_drop_phys = float(p_drop_phys)
         self.p_drop_sem = float(p_drop_sem)
         self.stride = torch.tensor([32.0])
 
+        # Fixed frozen 3x3 Sobel kernels (gx, gy), scaled by 1/4 so unit-step edge gives magnitude ~1.0
+        kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float32) * 0.25
+        ky = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], dtype=torch.float32) * 0.25
+        self.register_buffer("sobel_kernel", torch.stack([kx, ky], dim=0).unsqueeze(1))  # (2, 1, 3, 3)
+
         # Runtime transient attributes set by SignalSeqModel._predict_once
         self._seq_shape: tuple[int, int] | None = None
         self._valid: torch.Tensor | None = None
-        self._phys: torch.Tensor | None = None
+        self._in_gray: torch.Tensor | None = None
         self._res_um: torch.Tensor | None = None
         self._last_attn: torch.Tensor | None = None
         self._last_attn_prob: torch.Tensor | None = None
+        self._last_phys_attn: torch.Tensor | None = None
         self._last_aux_s: torch.Tensor | None = None
         self._last_aux_p: torch.Tensor | None = None
 
-        # Stream-S: spatial attention pooling over multi-scale 2D feature maps
+        # Stream-S: box-supervised spatial attention pooling over multi-scale 2D feature maps
         c_hi = ch[0]
         c_mid = min(32, max(8, c_hi // 2))
         g_mid = 8 if c_mid % 8 == 0 else 1
@@ -2226,9 +2233,15 @@ class SignalSeqPhysHead(nn.Module):
         dim = 3 * sum(ch)
         self.fc = nn.Linear(dim, feat)
 
-        # Stream-P: 2-layer 1D Conv stem over (B, c_phys, Z) radial profile map
+        # Stream-P: free end-to-end Cartesian focus gates over [P3 semantics, 3-ch Sobel/Gray grid] -> 2 masks
+        self.phys_attn_head = nn.Sequential(
+            nn.Conv2d(c_hi + 3, c_mid, 3, padding=1, bias=False),
+            nn.GroupNorm(g_mid, c_mid),
+            nn.ReLU(True),
+            nn.Conv2d(c_mid, 2, 1),
+        )
         self.phys_stem = nn.Sequential(
-            nn.Conv1d(c_phys, c_phys_emb, 3, padding=1),
+            nn.Conv1d(self.c_phys_in, c_phys_emb, 3, padding=1),
             ChanNorm1d(c_phys_emb),
             nn.ReLU(True),
             nn.Conv1d(c_phys_emb, c_phys_emb, 3, padding=1),
@@ -2239,8 +2252,7 @@ class SignalSeqPhysHead(nn.Module):
         # Fusion + Resolution FiLM conditioning (zero-init output layer => identity at epoch 0)
         self.inp = nn.Conv1d(feat + c_phys_emb, ch_tcn, 1)
         with torch.no_grad():
-            # Start with smaller weight on physics branch so pretrained 2D semantics stabilize first
-            self.inp.weight[:, feat:, :].mul_(0.25)
+            self.inp.weight[:, feat:, :].mul_(0.5)
 
         self.film_mlp = nn.Sequential(
             nn.Linear(1, 32),
@@ -2268,10 +2280,36 @@ class SignalSeqPhysHead(nn.Module):
             nn.Conv1d(64, 2, 1),
         )
 
+    def _compute_cartesian_sobel_grid(self, in_gray: torch.Tensor, ah: int, aw: int) -> torch.Tensor:
+        """Compute pure-Cartesian 3-channel [Sobel_Avg, Sobel_Max, Gray_Avg] at P3 grid (ah, aw) inside the graph."""
+        k = self.sobel_kernel.to(device=in_gray.device, dtype=in_gray.dtype)
+        g = F.conv2d(in_gray, k, padding=1)  # (N, 2, H, W)
+        smag = torch.sqrt(g[:, 0:1].pow(2) + g[:, 1:2].pow(2) + 1e-6)  # (N, 1, H, W)
+        ih, iw = int(in_gray.shape[2]), int(in_gray.shape[3])
+        if ih == ah and iw == aw:
+            s_avg, s_max, g_avg = smag, smag, in_gray
+        elif ih % ah == 0 and iw % aw == 0:
+            kh, kw = ih // ah, iw // aw
+            s_avg = F.avg_pool2d(smag, kernel_size=(kh, kw), stride=(kh, kw))
+            s_max = F.max_pool2d(smag, kernel_size=(kh, kw), stride=(kh, kw))
+            g_avg = F.avg_pool2d(in_gray, kernel_size=(kh, kw), stride=(kh, kw))
+        else:
+            s_avg = F.adaptive_avg_pool2d(smag, (ah, aw))
+            s_max = F.adaptive_max_pool2d(smag, (ah, aw))
+            g_avg = F.adaptive_avg_pool2d(in_gray, (ah, aw))
+        return torch.cat([s_avg, s_max, g_avg], dim=1)  # (N, 3, ah, aw)
+
+    @staticmethod
+    def _masked_pool(grid: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Weighted Cartesian spatial average of (N, C, H, W) using mask (N, 1, H, W) -> (N, C)."""
+        w = 0.01 + 0.99 * mask
+        return (grid * w).sum((2, 3)) / w.sum((2, 3)).clamp(min=1e-4)
+
     def forward(self, x: list[torch.Tensor] | torch.Tensor) -> torch.Tensor:
-        """Fuse 2D semantic features and radial physical profiles along Z -> (B, 4, Z)."""
+        """Fuse 2D semantic features and in-graph Cartesian Sobel focus curves along Z -> (B, 4, Z)."""
         feats = x if isinstance(x, (list, tuple)) else [x]
-        attn_logit = self.attn_head(feats[0])  # (B*Z, 1, H0, W0)
+        f0 = feats[0]
+        attn_logit = self.attn_head(f0)  # (B*Z, 1, ah, aw)
         attn = torch.sigmoid(attn_logit)
         pool_attn = 0.01 + 0.99 * attn
 
@@ -2296,21 +2334,51 @@ class SignalSeqPhysHead(nn.Module):
         else:
             b, z = f_sem.shape[0], 1
 
+        # In-graph pure Cartesian Sobel grid + free learned focus pooling
+        in_gray = self._in_gray
+        if in_gray is None:
+            phys_grid = f0.new_zeros((f0.shape[0], 3, ah, aw))
+        else:
+            phys_grid = self._compute_cartesian_sobel_grid(in_gray.to(device=f0.device, dtype=f0.dtype), ah, aw)
+
+        phys_m = torch.sigmoid(self.phys_attn_head(torch.cat([f0, phys_grid], dim=1)))  # (B*Z, 2, ah, aw)
+        m0 = phys_m[:, 0:1]
+        m1 = phys_m[:, 1:2]
+        bg_m = 1.0 - attn
+
+        p_vec = torch.cat(
+            [
+                self._masked_pool(phys_grid, attn),
+                self._masked_pool(phys_grid, m0),
+                self._masked_pool(phys_grid, m1),
+                self._masked_pool(phys_grid, bg_m),
+                phys_grid.mean((2, 3)),
+                phys_grid.amax((2, 3)),
+            ],
+            dim=1,
+        )  # (B*Z, 18)
+
         if not self.export:
-            h0, w0 = attn_logit.shape[2], attn_logit.shape[3]
-            self._last_attn = attn_logit.squeeze(1).reshape(b, z, h0, w0)
-            self._last_attn_prob = attn.detach().squeeze(1).reshape(b, z, h0, w0)
+            self._last_attn = attn_logit.squeeze(1).reshape(b, z, ah, aw)
+            self._last_attn_prob = attn.detach().squeeze(1).reshape(b, z, ah, aw)
+            self._last_phys_attn = phys_m.detach().reshape(b, z, 2, ah, aw)
 
         s_seq = f_sem.reshape(b, z, -1).transpose(1, 2)  # (B, feat, Z)
-
-        phys = self._phys
-        if phys is None:
-            phys = s_seq.new_zeros((b, self.c_phys, z))
-        else:
-            phys = phys.to(device=s_seq.device, dtype=s_seq.dtype)
-        p_seq = self.phys_stem(phys)  # (B, c_phys_emb, Z)
+        p_raw = p_vec.reshape(b, z, -1).transpose(1, 2)  # (B, 18, Z)
 
         valid = self._valid
+        if valid is not None:
+            v_pre = valid.unsqueeze(1)  # (B, 1, Z)
+            p_mean = (p_raw * v_pre).sum(2, keepdim=True) / v_pre.sum(2, keepdim=True).clamp(min=1.0)
+            p_rel = (p_raw - p_mean) / (p_mean.abs() + 0.05)
+            p_in = torch.cat([p_raw, p_rel], dim=1) * v_pre
+        else:
+            p_mean = p_raw.mean(2, keepdim=True)
+            p_rel = (p_raw - p_mean) / (p_mean.abs() + 0.05)
+            p_in = torch.cat([p_raw, p_rel], dim=1)
+
+        p_seq = self.phys_stem(p_in)  # (B, c_phys_emb, Z)
+
         if valid is not None:
             v_pre = valid.unsqueeze(1)
             s_seq = s_seq * v_pre
@@ -2345,7 +2413,6 @@ class SignalSeqPhysHead(nn.Module):
         gamma = gamma.unsqueeze(-1)  # (B, ch_tcn, 1)
         beta = beta.unsqueeze(-1)
 
-        valid = self._valid
         if valid is not None:
             v = valid.unsqueeze(1)  # (B, 1, Z)
             hid = (self.inp(fused) * (1.0 + gamma) + beta) * v

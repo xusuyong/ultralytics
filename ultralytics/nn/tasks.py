@@ -1133,7 +1133,7 @@ class SignalSeqModel(BaseModel):
     context) to output `(B, 2, Z)` per-slice mask and center logits.
     """
 
-    def __init__(self, cfg="yolov8s-signalseq.yaml", ch=1, nc=2, verbose=True, freeze_enc_bn=True):
+    def __init__(self, cfg="yolov8s-signalseq.yaml", ch=1, nc=None, verbose=True, freeze_enc_bn=True):
         """Initialize SignalSeqModel from a YAML configuration or dict."""
         super().__init__()
         self.freeze_enc_bn = freeze_enc_bn
@@ -1155,21 +1155,20 @@ class SignalSeqModel(BaseModel):
         return self
 
     def forward(self, x, *args, **kwargs):
-        """Forward pass for training (dict batch) or inference/export (tensor volume [+ phys, res_um])."""
+        """Forward pass for training (dict batch) or inference/export (tensor volume [+ optional res_um])."""
         if isinstance(x, dict):
             return self.loss(x, *args, **kwargs)
-        # Support positional (vol, phys, res_um) for ONNX/TRT multi-input export
+        # Support positional (vol, res_um) for ONNX/TRT export
         if args and isinstance(args[0], torch.Tensor):
-            phys = args[0]
-            res_um = args[1] if len(args) > 1 and isinstance(args[1], torch.Tensor) else kwargs.pop("res_um", None)
-            return self.predict(x, phys=phys, res_um=res_um, **kwargs)
+            res_um = args[0]
+            return self.predict(x, res_um=res_um, **kwargs)
         return self.predict(x, *args, **kwargs)
 
-    def predict(self, x, profile=False, augment=False, embed=None, valid=None, phys=None, res_um=None):
+    def predict(self, x, profile=False, augment=False, embed=None, valid=None, res_um=None):
         """Run 2.5D sequence forward pass on volume tensor x of shape (B, Z, H, W) or (B, Z, C, H, W)."""
-        return self._predict_once(x, profile=profile, embed=embed, valid=valid, phys=phys, res_um=res_um)
+        return self._predict_once(x, profile=profile, embed=embed, valid=valid, res_um=res_um)
 
-    def _predict_once(self, x, profile=False, embed=None, valid=None, phys=None, res_um=None):
+    def _predict_once(self, x, profile=False, embed=None, valid=None, res_um=None):
         """Flatten (B, Z, H, W) into (B*Z, C, H, W) for the 2D backbone, then restore (B, Z) in the sequence head."""
         if x.ndim == 5:
             b, z, c, h, w = x.shape
@@ -1182,6 +1181,7 @@ class SignalSeqModel(BaseModel):
         first_conv = next((m for m in self.model[:-1].modules() if isinstance(m, nn.Conv2d)), None)
         in_ch = first_conv.in_channels if first_conv is not None else c
         x = x.contiguous().reshape(b * z, c, h, w)
+        in_gray = x[:, :1]
         if c == 1 and in_ch > 1:
             x = x.expand(-1, in_ch, -1, -1)
 
@@ -1192,14 +1192,12 @@ class SignalSeqModel(BaseModel):
             head._valid = valid
             head._last_attn = None
             if isinstance(head, SignalSeqPhysHead):
-                if phys is None:
-                    phys = getattr(head, "_next_phys", None)
                 if res_um is None:
                     res_um = getattr(head, "_next_res_um", None)
-                head._phys = phys
+                head._in_gray = in_gray
                 head._res_um = res_um
-                head._next_phys = None
                 head._next_res_um = None
+                head._last_phys_attn = None
                 head._last_aux_s = None
                 head._last_aux_p = None
 
@@ -1284,7 +1282,7 @@ class SignalSeqModel(BaseModel):
                 head._seq_shape = None
                 head._valid = None
                 if isinstance(head, SignalSeqPhysHead):
-                    head._phys = None
+                    head._in_gray = None
                     head._res_um = None
 
     def init_criterion(self):
@@ -1305,7 +1303,6 @@ class SignalSeqModel(BaseModel):
             preds = self.predict(
                 batch["img"],
                 valid=batch.get("valid"),
-                phys=batch.get("phys"),
                 res_um=batch.get("res_um"),
             )
         head = self.model[-1]

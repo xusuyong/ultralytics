@@ -200,7 +200,7 @@ class SignalSeqTrainer(BaseTrainer):
         nb = self.device.type not in {"cpu", "mps"}
         out = dict(batch)
         img = batch["img"].to(self.device, non_blocking=nb).float()
-        for k in ("phys", "res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
+        for k in ("res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
             if k in batch:
                 out[k] = batch[k].to(self.device, non_blocking=nb).float()
         bsz = img.shape[0]
@@ -210,13 +210,6 @@ class SignalSeqTrainer(BaseTrainer):
         if "valid" in out:
             img = img * out["valid"].unsqueeze(-1).unsqueeze(-1)
         out["img"] = img
-        if "phys" in out:
-            # Mild multiplicative jitter + tiny noise on physics channels to prevent overfitting
-            ps = torch.empty((bsz, 1, 1), device=img.device, dtype=img.dtype).uniform_(0.95, 1.05)
-            p_aug = (out["phys"] * ps + torch.randn_like(out["phys"]) * 0.01).clamp_(0.0, 1.0)
-            if "valid" in out:
-                p_aug = p_aug * out["valid"].unsqueeze(1)
-            out["phys"] = p_aug
         return out
 
     def progress_string(self) -> str:

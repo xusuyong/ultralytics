@@ -325,16 +325,15 @@ class SignalSeqPhysValidator(SignalSeqValidator):
         self.metrics.results.update({"metrics/within1_phys": 0.0, "metrics/mae_phys": 0.0})
 
     def preprocess(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Move dual-stream validation tensors to device and bind phys/res_um to head for BaseValidator forward."""
+        """Move validation tensors to device and bind res_um to head for BaseValidator forward."""
         nb = self.device.type not in {"cpu", "mps"}
         out = dict(batch)
         out["img"] = batch["img"].to(self.device, non_blocking=nb).float()
-        for k in ("phys", "res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
+        for k in ("res_um", "valid", "mask", "mask_w", "heat", "off_t", "off_mask", "hw_t", "hw_mask", "roi_mask", "roi_valid"):
             if k in batch:
                 out[k] = batch[k].to(self.device, non_blocking=nb).float()
         if self._model_ref is not None and hasattr(self._model_ref, "model"):
             head = self._model_ref.model[-1]
-            head._next_phys = out.get("phys")
             head._next_res_um = out.get("res_um")
         return out
 
